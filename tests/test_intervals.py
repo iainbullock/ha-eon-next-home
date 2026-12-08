@@ -4,6 +4,7 @@ from datetime import UTC, date, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from homeassistant.helpers.update_coordinator import UpdateFailed
 from homeassistant.util import dt as dt_util
 from test_energy import FakeKraken, _half_hours, _no_sleep, _setup
 
@@ -96,7 +97,7 @@ async def test_disabled_hourly_keeps_sensors_and_store(
             side_effect=AssertionError("recorder accessed"),
         ),
     ):
-        entry = await _setup(hass, fake, {"hourly_statistics": False})
+        entry = await _setup(hass, fake, {"consumption_storage": "half_hourly"})
         data = hass.data[DOMAIN][entry.entry_id]
         assert data.consumption.last_update_success
         assert "statistics_version" not in entry.data
@@ -234,3 +235,166 @@ async def test_manual_reconciliation_does_not_advance_backfill_cursor(hass):
         None,
     )
     assert (await store.async_status("electricity"))["cursor"] == start.isoformat()
+
+
+@pytest.mark.parametrize("mode", [None, "hourly", "half_hourly", "both"])
+@patch("custom_components.eon_next_home.energy.asyncio.sleep", _no_sleep)
+async def test_storage_modes(
+    recorder_mock, hass, enable_custom_integrations, freezer, mode
+):
+    """Default mode never creates a store; each explicit mode writes only its destinations."""
+    from pytest_homeassistant_custom_component.components.recorder.common import (
+        async_wait_recording_done,
+    )
+    from test_energy import ACCOUNT, _hourly
+
+    from custom_components.eon_next_home.energy import statistic_id
+
+    dt_util.set_default_time_zone(dt_util.get_time_zone("Europe/London"))
+    freezer.move_to("2026-12-08T12:00:00+00:00")
+    fake = FakeKraken()
+    fake.readings["electricity"] = _half_hours(
+        datetime(2026, 12, 6, tzinfo=UTC), 48, 0.5, 6.5
+    )
+    options = {"consumption_storage": mode} if mode else {}
+    with patch(
+        "custom_components.eon_next_home.energy.IntervalStore", wraps=IntervalStore
+    ) as factory:
+        entry = await _setup(hass, fake, options)
+    await async_wait_recording_done(hass)
+    consumption = hass.data[DOMAIN][entry.entry_id].consumption
+    hourly = await _hourly(hass, statistic_id(ACCOUNT, "electricity", "consumption"))
+    assert len(hourly) == (0 if mode == "half_hourly" else 24)
+    assert consumption.previous_day["electricity"].kwh == 24
+    if mode in (None, "hourly"):
+        factory.assert_not_called()
+        assert consumption.intervals is None
+        with pytest.raises(UpdateFailed, match="Half-hour storage is disabled"):
+            await consumption.async_reconcile_day(date(2026, 12, 6))
+    else:
+        factory.assert_called_once()
+        day = await consumption.intervals.async_query_day(date(2026, 12, 6))
+        assert len(day["intervals"]) == 48
+        assert day["kwh"] == 24
+
+
+@patch("custom_components.eon_next_home.energy.asyncio.sleep", _no_sleep)
+async def test_switching_modes_keeps_history_and_backfills_independently(
+    recorder_mock, hass, enable_custom_integrations, freezer
+):
+    from pytest_homeassistant_custom_component.components.recorder.common import (
+        async_wait_recording_done,
+    )
+    from test_energy import ACCOUNT, _hourly
+
+    from custom_components.eon_next_home.energy import statistic_id
+
+    dt_util.set_default_time_zone(dt_util.get_time_zone("Europe/London"))
+    freezer.move_to("2026-12-08T12:00:00+00:00")
+    fake = FakeKraken()
+    fake.readings["electricity"] = _half_hours(
+        datetime(2026, 12, 1, tzinfo=UTC), 48 * 7, 0.5, 6.5
+    )
+    entry = await _setup(hass, fake)  # Existing installations stay hourly only.
+    with patch(
+        "custom_components.eon_next_home.coordinator.EonNextEVCoordinator.async_graphql_query",
+        new=lambda self, q, v=None: fake.query(self, q, v),
+    ):
+        for mode in ("half_hourly", "hourly", "both"):
+            hass.config_entries.async_update_entry(
+                entry, options={"consumption_storage": mode}
+            )
+            await hass.async_block_till_done(wait_background_tasks=True)
+            await async_wait_recording_done(hass)
+            consumption = hass.data[DOMAIN][entry.entry_id].consumption
+            # Switching modes never deletes the original recorder history.
+            hourly = await _hourly(
+                hass, statistic_id(ACCOUNT, "electricity", "consumption")
+            )
+            assert len(hourly) == 24 * 7
+            assert hourly[-1]["sum"] == 24 * 7
+            if mode == "hourly":
+                assert consumption.intervals is None
+            else:
+                # The oldest day is outside recorder's normal recent overlap.
+                day = await consumption.intervals.async_query_day(date(2026, 12, 1))
+                assert day["kwh"] == 24
+                assert len(day["intervals"]) == 48
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ({}, "hourly"),
+        ({"hourly_statistics": False}, "half_hourly"),
+        ({"hourly_statistics": True}, "both"),
+        ({"hourly_statistics": False, "consumption_storage": "hourly"}, "hourly"),
+    ],
+)
+def test_prototype_options_migrate_without_overriding_new_selection(options, expected):
+    from custom_components.eon_next_home.const import consumption_storage_mode
+
+    assert consumption_storage_mode(options) == expected
+
+
+async def test_query_cannot_enable_disabled_store(hass, hass_ws_client):
+    from types import SimpleNamespace
+
+    from custom_components.eon_next_home.intervals import async_register_interval_query
+
+    reconcile = AsyncMock()
+    hass.data[DOMAIN] = {
+        "test": SimpleNamespace(
+            consumption=SimpleNamespace(intervals=None, async_reconcile_day=reconcile)
+        )
+    }
+    async_register_interval_query(hass)
+    client = await hass_ws_client(hass)
+    await client.send_json(
+        {
+            "id": 1,
+            "type": f"{DOMAIN}/electricity_intervals",
+            "config_entry_id": "test",
+            "date": "2026-12-08",
+            "refresh": True,
+        }
+    )
+    assert (await client.receive_json())["error"]["code"] == "storage_disabled"
+    reconcile.assert_not_awaited()
+
+
+@patch("custom_components.eon_next_home.energy.asyncio.sleep", _no_sleep)
+async def test_reenabling_both_fills_a_long_disabled_gap(
+    recorder_mock, hass, enable_custom_integrations, freezer
+):
+    from pytest_homeassistant_custom_component.components.recorder.common import (
+        async_wait_recording_done,
+    )
+
+    dt_util.set_default_time_zone(dt_util.get_time_zone("Europe/London"))
+    freezer.move_to("2026-12-02T12:00:00+00:00")
+    fake = FakeKraken()
+    start = datetime(2026, 12, 1, tzinfo=UTC)
+    fake.readings["electricity"] = _half_hours(start, 48, 0.5, 6.5)
+    entry = await _setup(hass, fake, {"consumption_storage": "both"})
+    original = hass.data[DOMAIN][entry.entry_id].consumption.intervals
+    freezer.move_to("2026-12-12T12:00:00+00:00")
+    fake.readings["electricity"] = _half_hours(start, 48 * 11, 0.5, 6.5)
+    with patch(
+        "custom_components.eon_next_home.coordinator.EonNextEVCoordinator.async_graphql_query",
+        new=lambda self, q, v=None: fake.query(self, q, v),
+    ):
+        hass.config_entries.async_update_entry(
+            entry, options={"consumption_storage": "hourly"}
+        )
+        await hass.async_block_till_done(wait_background_tasks=True)
+        await async_wait_recording_done(hass)
+        assert not (await original.async_query_day(date(2026, 12, 2)))["has_readings"]
+        hass.config_entries.async_update_entry(
+            entry, options={"consumption_storage": "both"}
+        )
+        await hass.async_block_till_done(wait_background_tasks=True)
+        consumption = hass.data[DOMAIN][entry.entry_id].consumption
+        day = await consumption.intervals.async_query_day(date(2026, 12, 2))
+        assert day["kwh"] == 24
+        assert len(day["intervals"]) == 48

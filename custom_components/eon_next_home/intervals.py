@@ -200,6 +200,15 @@ def async_register_interval_query(hass):
         if data is None:
             connection.send_error(msg["id"], "not_found", "Account is not loaded")
             return
+        # A query must not silently opt an account into new storage behavior.
+        # Old files may exist after switching back; leave them untouched.
+        if data.consumption.intervals is None:
+            connection.send_error(
+                msg["id"],
+                "storage_disabled",
+                "Enable Half-hour only or Both in integration options",
+            )
+            return
         try:
             day = date.fromisoformat(msg["date"])
             if day == date.max or day.year < 1900 or day.isoformat() != msg["date"]:

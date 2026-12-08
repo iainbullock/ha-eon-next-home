@@ -53,11 +53,11 @@
         "data": {
           "scan_interval": "Scan interval (minutes)",
           "adaptive_polling": "Adaptive polling",
-          "hourly_statistics": "Write hourly recorder statistics"
+          "consumption_storage": "Consumption storage mode"
         },
         "data_description": {
           "adaptive_polling": "Poll every 2 minutes for 15 minutes after the car is plugged in or unplugged or E.ON changes its plan. Otherwise the scan interval above.",
-          "hourly_statistics": "Disable to keep half-hour import data and energy/EV sensors without writing hourly statistics. Existing recorder history is retained."
+          "consumption_storage": "Hourly only keeps the existing recorder behavior. Half-hour only enables the interval store and stops hourly writes. Both writes to both stores. Switching modes keeps existing history and all energy/EV sensors."
         }
       }
     }
@@ -95,6 +95,15 @@
           "name": "E.ON Next account",
           "description": "Only needed if more than one E.ON Next account is set up."
         }
+      }
+    }
+  },
+  "selector": {
+    "consumption_storage": {
+      "options": {
+        "hourly": "Hourly only (existing behavior)",
+        "half_hourly": "Half-hour only",
+        "both": "Both"
       }
     }
   }

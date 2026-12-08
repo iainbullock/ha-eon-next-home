@@ -18,9 +18,28 @@ CONF_DEVICE_ID = "device_id"
 CONF_NAME_DEVICE_AFTER_VEHICLE = "name_device_after_vehicle"
 DEVICE_NAME = "E.ON Next"
 CONF_STATISTICS_VERSION = "statistics_version"
-# Per fuel, how far a full re-import has got, so a failed one resumes there
+# Retained only to migrate options from the unreleased boolean prototype.
 CONF_HOURLY_STATISTICS = "hourly_statistics"
+CONF_CONSUMPTION_STORAGE = "consumption_storage"
+STORAGE_HOURLY = "hourly"
+STORAGE_HALF_HOURLY = "half_hourly"
+STORAGE_BOTH = "both"
 
+
+def consumption_storage_mode(options) -> str:
+    """Keep existing installations hourly-only unless the user opts in.
+
+    Explicit prototype options retain their meaning; merely upgrading from
+    upstream must not create a new database or start a second backfill.
+    """
+    if mode := options.get(CONF_CONSUMPTION_STORAGE):
+        return mode
+    if CONF_HOURLY_STATISTICS in options:
+        return STORAGE_BOTH if options[CONF_HOURLY_STATISTICS] else STORAGE_HALF_HOURLY
+    return STORAGE_HOURLY
+
+
+# Per fuel, how far a full re-import has got, so a failed one resumes there
 CONF_BACKFILL_PROGRESS = "backfill_progress"
 
 # Polling interval — configurable via the integration's options flow

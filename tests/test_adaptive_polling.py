@@ -189,20 +189,20 @@ async def test_the_option_is_offered_and_saved(
         assert schema == {
             CONF_SCAN_INTERVAL: 10,
             CONF_ADAPTIVE_POLLING: False,
-            "hourly_statistics": True,
+            "consumption_storage": "hourly",
         }
         result = await hass.config_entries.options.async_configure(
             result["flow_id"],
             {
                 CONF_SCAN_INTERVAL: 10,
                 CONF_ADAPTIVE_POLLING: True,
-                "hourly_statistics": False,
+                "consumption_storage": "half_hourly",
             },
         )
     assert entry.options == {
         CONF_SCAN_INTERVAL: 10,
         CONF_ADAPTIVE_POLLING: True,
-        "hourly_statistics": False,
+        "consumption_storage": "half_hourly",
     }
 
     with patch(
@@ -213,5 +213,5 @@ async def test_the_option_is_offered_and_saved(
     assert result["data_schema"]({}) == {
         CONF_SCAN_INTERVAL: 10,
         CONF_ADAPTIVE_POLLING: True,
-        "hourly_statistics": False,
+        "consumption_storage": "half_hourly",
     }

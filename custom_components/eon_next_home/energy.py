@@ -38,7 +38,6 @@ from homeassistant.util import dt as dt_util
 
 from .const import (
     CONF_BACKFILL_PROGRESS,
-    CONF_HOURLY_STATISTICS,
     CONF_STATISTICS_VERSION,
     CONSUMPTION_BACKFILL_DAYS,
     CONSUMPTION_OVERLAP_DAYS,
@@ -54,7 +53,11 @@ from .const import (
     QUERY_MEASUREMENTS,
     QUERY_TARIFFS,
     STATISTICS_VERSION,
+    STORAGE_BOTH,
+    STORAGE_HALF_HOURLY,
+    STORAGE_HOURLY,
     TARIFF_SCAN_INTERVAL,
+    consumption_storage_mode,
 )
 from .coordinator import EonNextEVCoordinator
 from .intervals import IntervalStore
@@ -404,8 +407,15 @@ class EonNextConsumptionCoordinator(DataUpdateCoordinator[dict[str, datetime | N
         self._tariffs = tariffs
         self.account_number = ev.account_number
         self._import_lock = asyncio.Lock()
-        self.intervals = IntervalStore(hass, entry.entry_id)
-        self.hourly_statistics = entry.options.get(CONF_HOURLY_STATISTICS, True)
+        mode = consumption_storage_mode(entry.options)
+        self.hourly_statistics = mode in (STORAGE_HOURLY, STORAGE_BOTH)
+        # No store object means no database reads, schema creation or extra
+        # history walk in the default mode. Retained files are left untouched.
+        self.intervals = (
+            IntervalStore(hass, entry.entry_id)
+            if mode in (STORAGE_HALF_HOURLY, STORAGE_BOTH)
+            else None
+        )
         # The latest whole day of readings per fuel, for the previous day sensors
         self.previous_day: dict[str, DayTotal] = {}
 
@@ -438,6 +448,7 @@ class EonNextConsumptionCoordinator(DataUpdateCoordinator[dict[str, datetime | N
                 self.update_interval = timedelta(minutes=CONSUMPTION_RETRY_INTERVAL)
                 raise
             self.update_interval = timedelta(minutes=CONSUMPTION_SCAN_INTERVAL)
+            # Half-hour imports cannot certify an hourly migration was done.
             if full and self.hourly_statistics:
                 data = {**self._entry.data, CONF_STATISTICS_VERSION: STATISTICS_VERSION}
                 data.pop(CONF_BACKFILL_PROGRESS, None)
@@ -509,15 +520,26 @@ class EonNextConsumptionCoordinator(DataUpdateCoordinator[dict[str, datetime | N
                     "Backfilling E.ON Next %s readings; this can take a minute", fuel
                 )
 
-        status = await self.intervals.async_status(fuel)
-        if not status.get("complete"):
-            store_start = (
-                dt_util.parse_datetime(status["cursor"])
-                if status.get("cursor")
-                else (now - timedelta(days=CONSUMPTION_BACKFILL_DAYS)).replace(
+        # The optional store needs its own initial history, even when recorder
+        # already has data. Hourly-only imports retain the upstream cursor.
+        if self.intervals is not None:
+            status = await self.intervals.async_status(fuel)
+            # Recorder may have continued for weeks in Hourly only while
+            # this store was paused. Its own watermark must close that gap,
+            # rather than trusting recorder's much newer three-day overlap.
+            cursor = (
+                status.get("readings_through")
+                if status.get("complete")
+                else status.get("cursor")
+            ) or status.get("cursor")
+            if cursor:
+                store_start = dt_util.parse_datetime(cursor)
+                if status.get("complete"):
+                    store_start -= timedelta(days=CONSUMPTION_OVERLAP_DAYS)
+            else:
+                store_start = (now - timedelta(days=CONSUMPTION_BACKFILL_DAYS)).replace(
                     hour=0, minute=0, second=0, microsecond=0
                 )
-            )
             if store_start < fetch_from:
                 fetch_from = _floor_hour(store_start)
                 bases = (
@@ -539,7 +561,8 @@ class EonNextConsumptionCoordinator(DataUpdateCoordinator[dict[str, datetime | N
             total += len(readings)
             uncosted += sum(r.cost is None for r in readings)
             _tally_days(days, readings)
-            await self.intervals.async_upsert(fuel, readings, window_end)
+            if self.intervals is not None:
+                await self.intervals.async_upsert(fuel, readings, window_end)
             if readings:
                 if self.hourly_statistics:
                     self._write_statistics(
@@ -551,7 +574,8 @@ class EonNextConsumptionCoordinator(DataUpdateCoordinator[dict[str, datetime | N
                 # Floor to the hour so a resumed run re-fetches any partial hour
                 self._save_backfill_progress(fuel, _floor_hour(window_end))
 
-        await self.intervals.async_complete(fuel, now)
+        if self.intervals is not None:
+            await self.intervals.async_complete(fuel, now)
         if uncosted:
             _LOGGER.warning(
                 "E.ON Next returned %d of %d %s half-hours without a cost; "
@@ -564,7 +588,7 @@ class EonNextConsumptionCoordinator(DataUpdateCoordinator[dict[str, datetime | N
         # always among these readings. If nothing came back, keep the last one
         if previous_day := _latest_complete_day(days):
             self.previous_day[fuel] = previous_day
-        if fuel == "electricity":
+        if fuel == "electricity" and self.intervals is not None:
             status = await self.intervals.async_status(fuel)
             return (
                 dt_util.parse_datetime(status["readings_through"])
@@ -577,6 +601,8 @@ class EonNextConsumptionCoordinator(DataUpdateCoordinator[dict[str, datetime | N
 
     async def async_reconcile_day(self, day: date) -> None:
         """Re-read one selected local day, without writing hourly statistics."""
+        if self.intervals is None:
+            raise UpdateFailed("Half-hour storage is disabled")
         start = dt_util.as_utc(dt_util.start_of_local_day(day))
         end = dt_util.as_utc(dt_util.start_of_local_day(day + timedelta(days=1)))
         async with self._import_lock:

@@ -7,7 +7,8 @@ The half-hour changes were developed with OpenAI Codex assistance.
 
 ## Storage and import
 
-The integration retains supplier readings in an entry-specific SQLite database
+When Half-hour only or Both is selected, the integration retains supplier
+readings in an entry-specific SQLite database
 under Home Assistant's `.storage` directory. It is separate from recorder and
 contains no authentication credentials. Include it in private HA backups; do
 not commit it or supplier exports to Git. Removing the config entry does not
@@ -35,20 +36,43 @@ No retention purge is performed. `backfill_complete` means the initial query
 walk finished, not that the supplier supplied every expected interval or cost.
 `readings_through` is the latest stored interval end, not a completeness promise.
 
-## Hourly recorder option
+## Consumption storage mode
 
-Configure **Write hourly recorder statistics** in the integration options.
-It defaults to enabled for compatibility with v1.6.0. Disable it to stop hourly
-consumption AND cost writes for electricity and gas. The independent store,
-tariff and EV coordinators, Previous Day sensors, Readings Up To and Readings
-Stale continue to work. Existing recorder history is retained. Recorder remains
-an integration dependency, but the disabled consumption importer does not query
-or write recorder. Re-enabling uses upstream's recorder-cursor backfill behavior.
+Choose **Consumption storage mode** in the integration options:
 
-Installing this branch with default options can reconcile older hourly data
-while initially populating the new store. Back up/export existing statistics
-before migration if an untouched comparison baseline is needed. A versioned
-release and deployment procedure must be reviewed before installation.
+| Mode | Hourly recorder writes | Separate interval store | Date query |
+| --- | --- | --- | --- |
+| Hourly only (default) | Yes, existing behavior | Disabled, no disk access | Disabled |
+| Half-hour only | No | Enabled | Enabled |
+| Both | Yes | Enabled | Enabled |
+
+Existing upstream installations and new installations default to Hourly only.
+Upgrading alone does not create the new database, read a retained database, or
+start its initial backfill. The EV, tariff, Previous Day, Readings Up To and
+Readings Stale sensors continue in all modes. This option applies to electricity
+and gas; the public date query currently exposes electricity only. Recorder
+remains an integration dependency, but Half-hour only consumption imports do
+not read or write recorder.
+
+Saving options reloads the integration entry. Switching modes never deletes
+either store. Choosing Half-hour only or Both for the first time starts an
+independent initial history import, even when recorder already contains data.
+Switching back to Hourly only leaves the interval database untouched, and date
+queries return `storage_disabled` until it is re-enabled. Returning to an enabled
+interval mode retains its rows and resumes/reconciles from its own watermark,
+including gaps longer than three days while it was disabled. Re-enabling
+hourly writes resumes the existing recorder-cursor backfill behavior. A pending
+hourly statistics migration is never marked complete by Half-hour only imports.
+
+The unreleased prototype's explicit `hourly_statistics: true` maps to Both and
+`false` to Half-hour only, so existing development selections retain meaning.
+The new mode takes precedence; saving options replaces the prototype field.
+No production config-entry migration is needed merely to retain the default.
+
+Both may reconcile older hourly data while initially populating the new store.
+Preserve a private original hourly export before migration if it is needed as
+an untouched comparison baseline. A versioned release and deployment procedure
+must be reviewed before installation.
 
 ## Date query
 
@@ -63,7 +87,8 @@ const result = await hass.callWS({
 });
 ```
 
-`refresh: false` reads the local store only. `refresh: true` additionally reads
+`refresh: false` reads the local store only. Both query and refresh are disabled
+in Hourly only mode, even if a retained interval database exists. `refresh: true` additionally reads
 the selected day from the supplier, under the import lock, then updates the
 store. Refresh requires an HA administrator and never writes hourly statistics
 or changes the E.ON account/EV. Use it explicitly, not on every date change or
@@ -142,3 +167,29 @@ be proposed:
    proposal with a restore method and obtain separate deletion approval. Do not
    delete the recorder database, unrelated series, entity history or integration
    data. Record the approved identifiers rather than guessing from a prefix.
+
+
+## Automated validation — 8 December 2026
+
+529 tests passed locally under Linux (WSL on the laptop), Python 3.14.10,
+Home Assistant 2026.10.4 and pytest-homeassistant-custom-component 0.13.375.
+Ruff 0.17.6 check/format and `git diff --check` also passed.
+
+Tests include all three modes, the unchanged default storage path, selected
+destinations, sensor retention, mode changes without history deletion, a gap
+longer than the reconciliation overlap, independent initial backfill, DST folds,
+pending/zero/invalid costs, atomic persistence and authenticated query guards.
+
+Reproduce using a Linux Python 3.14 virtual environment with the dependencies
+in `requirements_test.txt` (the validated HA test plugin version is noted above):
+
+```sh
+python -m pytest -q --disable-warnings --tb=short --show-capture=no
+ruff check custom_components tests
+ruff format --check custom_components tests
+git diff --check
+```
+
+No live HA installation, actual supplier backfill/totals comparison, dashboard
+edit or physical test was performed. Those remain separate migration gates.
+The manifest retains 1.6.0 during development; this is not a published release.

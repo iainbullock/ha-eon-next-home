@@ -25,11 +25,26 @@
 ## Half-hour import development
 
 This fork branch adds a separate supplier interval store, a date-based WebSocket
-query and an option to disable hourly recorder writes while retaining energy and
-EV sensors. See [Half-hour import data](docs/half-hour-import.md) for the API,
+query and an opt-in consumption storage mode while retaining energy and EV
+sensors. Hourly only is the default; Half-hour only and Both enable the new store.
+See [Half-hour import data](docs/half-hour-import.md) for the API,
 dashboard design and migration review gates. This is development work based on
 v1.6.0; no release or live migration is implied. Original integration credit
-remains with Callum Everatt and contributors; fork changes used Codex assistance.
+remains with Callum Everatt and contributors.
+
+## Development approach and validation
+
+The implementation, tests and documentation for this fork's modifications were
+generated primarily using OpenAI Codex under my direction. I specified the
+required behaviour and reviewed the proposed approach and automated test
+results. I have not independently reviewed every implementation detail.
+
+Automated regression tests and lint/format checks pass locally. These changes
+have not yet been installed or tested against my live Home Assistant instance
+or real supplier readings. This does not establish compatibility with other
+setups. See the [validation and migration notes](docs/half-hour-import.md) for
+scope and limitations. This statement applies to the fork modifications;
+the original integration remains the work of its credited contributors.
 
 ## Features
 
