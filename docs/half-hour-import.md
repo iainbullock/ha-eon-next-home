@@ -40,7 +40,7 @@ walk finished, not that the supplier supplied every expected interval or cost.
 
 Live investigation of the testing release found a supplier response anomaly:
 the complete 25 October 2026 London-day query returned 49 intervals, omitting
-01:00–01:30 GMT, but a request for that exact UTC half-hour returned its reading.
+01:00â€“01:30 GMT, but a request for that exact UTC half-hour returned its reading.
 Therefore a missing interval in a wide response is not necessarily absent meter
 data. This development fix recovers small internal gaps in electricity imports
 when Half-hour only or Both is selected; Hourly only retains its existing path.
@@ -78,7 +78,7 @@ Choose **Consumption storage mode** in the integration options:
 
 | Mode | Hourly recorder writes | Separate interval store | Date query |
 | --- | --- | --- | --- |
-| Hourly only (default) | Yes, existing behavior | Disabled, no disk access | Disabled |
+| Hourly only (default) | Yes, existing behaviour | Disabled, no disk access | Disabled |
 | Half-hour only | No | Enabled | Enabled |
 | Both | Yes | Enabled | Enabled |
 
@@ -97,7 +97,7 @@ Switching back to Hourly only leaves the interval database untouched, and date
 queries return `storage_disabled` until it is re-enabled. Returning to an enabled
 interval mode retains its rows and resumes/reconciles from its own watermark,
 including gaps longer than three days while it was disabled. Re-enabling
-hourly writes resumes the existing recorder-cursor backfill behavior. A pending
+hourly writes resumes the existing recorder-cursor backfill behaviour. A pending
 hourly statistics migration is never marked complete by Half-hour only imports.
 
 The unreleased prototype's explicit `hourly_statistics: true` maps to Both and
@@ -167,7 +167,7 @@ status, gap count and pending-cost count above a table:
 
 | Local interval | Import kWh | Effective p/kWh | Supplier usage cost |
 | --- | ---: | ---: | ---: |
-| Offset-bearing start–end | Three decimals for display | Two decimals, or em dash at zero usage | GBP, or Pending |
+| Offset-bearing startâ€“end | Three decimals for display | Two decimals, or em dash at zero usage | GBP, or Pending |
 
 Keep original precision in calculations. Show missing intervals as Missing,
 not zero; show an empty day as No supplier readings. Suppress full-day totals
@@ -205,9 +205,9 @@ be proposed:
    data. Record the approved identifiers rather than guessing from a prefix.
 
 
-## Automated validation — 8 December 2026
+## Automated validation â€” 8 December 2026
 
-529 tests passed locally under Linux (WSL on the laptop), Python 3.14.10,
+540 tests passed locally under Linux (WSL on the laptop), Python 3.14.10,
 Home Assistant 2026.10.4 and pytest-homeassistant-custom-component 0.13.375.
 Ruff 0.17.6 check/format and `git diff --check` also passed.
 
