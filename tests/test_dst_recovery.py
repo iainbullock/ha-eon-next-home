@@ -260,3 +260,49 @@ async def test_both_replays_recorder_after_a_half_hour_only_repair(hass):
     )
     coord._async_iter_readings.assert_called_once_with("electricity", horizon, now)
     assert entry.data[CONF_INTERVAL_HOURLY_RECOVERY_VERSION] == 1
+
+
+async def test_repair_checkpoint_waits_for_recorder_commit(hass):
+    import asyncio
+    from unittest.mock import MagicMock
+
+    from test_energy_units import _batches, _entry, _instance
+
+    from custom_components.eon_next_home import energy
+
+    entry = _entry(hass, statistics_version=2)
+    hass.config_entries.async_update_entry(
+        entry, options={"consumption_storage": "both"}
+    )
+    coord = _consumption(hass, entry=entry)
+    now = datetime(2026, 12, 8, tzinfo=UTC)
+    stat = statistic_id(ACCOUNT, "electricity", "consumption")
+    instance, _ = _instance(
+        {stat: [{"start": datetime(2026, 12, 6, tzinfo=UTC).timestamp()}]}
+    )
+    coord._async_sums_before = AsyncMock(return_value={})
+    coord._async_iter_readings = _batches((GAP + timedelta(days=1), [reading(GAP)]))
+    coord._write_statistics = MagicMock()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def commit():
+        entered.set()
+        await release.wait()
+
+    instance.async_block_till_done = AsyncMock(side_effect=commit)
+    with (
+        patch.object(energy, "get_instance", return_value=instance),
+        patch.object(energy.dt_util, "utcnow", return_value=now),
+    ):
+        task = asyncio.create_task(coord._async_import_fuel("electricity", False))
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            coord._write_statistics.assert_called_once()
+            assert CONF_INTERVAL_HOURLY_RECOVERY_PROGRESS not in entry.data
+            assert CONF_INTERVAL_HOURLY_RECOVERY_VERSION not in entry.data
+        finally:
+            release.set()
+            await task
+    instance.async_block_till_done.assert_awaited_once()
+    assert entry.data[CONF_INTERVAL_HOURLY_RECOVERY_VERSION] == 1

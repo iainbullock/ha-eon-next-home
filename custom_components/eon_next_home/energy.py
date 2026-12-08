@@ -613,6 +613,11 @@ class EonNextConsumptionCoordinator(DataUpdateCoordinator[dict[str, datetime | N
                     self._write_statistics(
                         fuel, readings, sums, consumption_id, cost_id
                     )
+                    if repair_history:
+                        # These writes are queued. Persist them before the
+                        # repair cursor can advance or a resumed import can
+                        # read its cumulative base from recorder.
+                        await get_instance(self.hass).async_block_till_done()
                 batch_end = max(r.end for r in readings)
                 latest = batch_end if latest is None else max(latest, batch_end)
             if repair_history:
