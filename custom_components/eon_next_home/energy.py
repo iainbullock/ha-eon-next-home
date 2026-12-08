@@ -15,6 +15,7 @@ from collections import defaultdict
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
+from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
@@ -38,6 +39,10 @@ from homeassistant.util import dt as dt_util
 
 from .const import (
     CONF_BACKFILL_PROGRESS,
+    CONF_INTERVAL_HOURLY_RECOVERY_PROGRESS,
+    CONF_INTERVAL_HOURLY_RECOVERY_VERSION,
+    CONF_INTERVAL_RECOVERY_PROGRESS,
+    CONF_INTERVAL_RECOVERY_VERSION,
     CONF_STATISTICS_VERSION,
     CONSUMPTION_BACKFILL_DAYS,
     CONSUMPTION_OVERLAP_DAYS,
@@ -45,6 +50,9 @@ from .const import (
     CONSUMPTION_SCAN_INTERVAL,
     DOMAIN,
     GATEWAY_TIMEOUT_STATUSES,
+    INTERVAL_RECOVERY_VERSION,
+    MAX_GAP_RECOVERY_QUERIES,
+    MAX_RECOVERABLE_GAP_HOURS,
     MEASUREMENT_FILTERS,
     MEASUREMENTS_CHUNK_DAYS,
     MEASUREMENTS_MIN_SPLIT_HOURS,
@@ -473,6 +481,26 @@ class EonNextConsumptionCoordinator(DataUpdateCoordinator[dict[str, datetime | N
         consumption_id = statistic_id(self.account_number, fuel, "consumption")
         cost_id = statistic_id(self.account_number, fuel, "cost")
         now = dt_util.utcnow()
+        repair_history = (
+            self.intervals is not None
+            and fuel == "electricity"
+            and (
+                self._entry.data.get(CONF_INTERVAL_RECOVERY_VERSION, 0)
+                < INTERVAL_RECOVERY_VERSION
+                or (
+                    self.hourly_statistics
+                    and self._entry.data.get(CONF_INTERVAL_HOURLY_RECOVERY_VERSION, 0)
+                    < INTERVAL_RECOVERY_VERSION
+                )
+            )
+        )
+        # A completed Half-hour only repair cannot certify old recorder sums.
+        # Separate cursors also make switching modes during a repair safe.
+        recovery_progress_key = (
+            CONF_INTERVAL_HOURLY_RECOVERY_PROGRESS
+            if self.hourly_statistics
+            else CONF_INTERVAL_RECOVERY_PROGRESS
+        )
 
         resume_from = None  # pragma: no mutate: None and "" are both falsy
         if full:
@@ -548,6 +576,23 @@ class EonNextConsumptionCoordinator(DataUpdateCoordinator[dict[str, datetime | N
                     else {}
                 )
 
+        if repair_history:
+            # Existing pre-release stores can contain an October DST gap far
+            # outside the normal overlap. Replay once, with a separate resumable
+            # cursor, so Both also corrects subsequent recorder cumulative sums.
+            saved = self._entry.data.get(recovery_progress_key)
+            repair_from = dt_util.parse_datetime(saved) if saved else None
+            repair_from = repair_from or (
+                now - timedelta(days=CONSUMPTION_BACKFILL_DAYS)
+            ).replace(hour=0, minute=0, second=0, microsecond=0)
+            if repair_from < fetch_from:
+                fetch_from = _floor_hour(repair_from)
+                bases = (
+                    await self._async_sums_before(fetch_from, {consumption_id, cost_id})
+                    if self.hourly_statistics
+                    else {}
+                )
+
         sums = {
             consumption_id: bases.get(consumption_id, 0.0),
             cost_id: bases.get(cost_id, 0.0),
@@ -570,12 +615,30 @@ class EonNextConsumptionCoordinator(DataUpdateCoordinator[dict[str, datetime | N
                     )
                 batch_end = max(r.end for r in readings)
                 latest = batch_end if latest is None else max(latest, batch_end)
+            if repair_history:
+                self.hass.config_entries.async_update_entry(
+                    self._entry,
+                    data={
+                        **self._entry.data,
+                        recovery_progress_key: _floor_hour(window_end).isoformat(),
+                    },
+                )
             if full and self.hourly_statistics:
                 # Floor to the hour so a resumed run re-fetches any partial hour
                 self._save_backfill_progress(fuel, _floor_hour(window_end))
 
         if self.intervals is not None:
             await self.intervals.async_complete(fuel, now)
+        if repair_history:
+            data = {
+                **self._entry.data,
+                CONF_INTERVAL_RECOVERY_VERSION: INTERVAL_RECOVERY_VERSION,
+            }
+            data.pop(recovery_progress_key, None)
+            if self.hourly_statistics:
+                data[CONF_INTERVAL_HOURLY_RECOVERY_VERSION] = INTERVAL_RECOVERY_VERSION
+                data.pop(CONF_INTERVAL_RECOVERY_PROGRESS, None)
+            self.hass.config_entries.async_update_entry(self._entry, data=data)
         if uncosted:
             _LOGGER.warning(
                 "E.ON Next returned %d of %d %s half-hours without a cost; "
@@ -714,18 +777,73 @@ class EonNextConsumptionCoordinator(DataUpdateCoordinator[dict[str, datetime | N
             for property_id, first in firsts.items():
                 if first >= chunk_end:
                     continue
+                recover_gaps = fuel == "electricity" and self.intervals is not None
+                # One adjacent half-hour brackets a hole at a weekly boundary.
+                # Filter overlap before tallying/writing, so it is never counted
+                # twice. Stay inside the requested overall history window.
+                query_start = (
+                    max(start, chunk_start - timedelta(minutes=30))
+                    if recover_gaps
+                    else chunk_start
+                )
+                query_end = (
+                    min(end, chunk_end + timedelta(minutes=30))
+                    if recover_gaps
+                    else chunk_end
+                )
                 chunk = await self._async_query_split_on_timeout(
-                    property_id, fuel, chunk_start, chunk_end, MEASUREMENTS_PAGE_SIZE
+                    property_id, fuel, query_start, query_end, MEASUREMENTS_PAGE_SIZE
                 )
                 if any(r.cost is None for r in chunk):
                     chunk = await self._async_refetch_by_day(
-                        property_id, fuel, chunk_start, chunk_end
+                        property_id, fuel, query_start, query_end
                     )
+                if recover_gaps:
+                    chunk = await self._async_recover_interval_gaps(
+                        property_id, fuel, chunk
+                    )
+                    chunk = [r for r in chunk if chunk_start <= r.start < chunk_end]
                 readings += [replace(r, property_id=property_id) for r in chunk]
             yield chunk_end, readings
             chunk_start = chunk_end
             if chunk_start < end:
                 await asyncio.sleep(1)  # be gentle during a backfill
+
+    async def _async_recover_interval_gaps(
+        self, property_id: str, fuel: str, readings: list[Reading]
+    ) -> list[Reading]:
+        """Recover small internal holes without inventing supply boundaries.
+
+        E.ON can omit the repeated-hour reading from a whole-day response yet
+        return it for an exact UTC half-hour request. UTC traversal distinguishes
+        both autumn folds and never invents the spring's nonexistent local hour.
+        Only bracketed gaps of at most two hours are probed; no broad scans of
+        empty days, future data, or the period before/after a property's supply.
+        """
+        unique = {(r.start, r.end): r for r in readings}
+        ordered = sorted(unique.values(), key=lambda r: r.start)
+        attempted = 0
+        for left, right in pairwise(ordered):
+            gap = right.start - left.end
+            if not timedelta() < gap <= timedelta(hours=MAX_RECOVERABLE_GAP_HOURS):
+                continue
+            if gap % timedelta(minutes=30):
+                continue
+            missing = left.end
+            while missing < right.start and attempted < MAX_GAP_RECOVERY_QUERIES:
+                end = missing + timedelta(minutes=30)
+                attempted += 1
+                await asyncio.sleep(1)
+                recovered = await self._async_query_split_on_timeout(
+                    property_id, fuel, missing, end, 1
+                )
+                # Some endpoints include neighboring/boundary rows. Accept only
+                # the requested interval; leave a genuine absence visibly missing.
+                for reading in recovered:
+                    if reading.start == missing and reading.end == end:
+                        unique[(reading.start, reading.end)] = reading
+                missing = end
+        return sorted(unique.values(), key=lambda r: r.start)
 
     async def _async_refetch_by_day(
         self, property_id: str, fuel: str, start: datetime, end: datetime

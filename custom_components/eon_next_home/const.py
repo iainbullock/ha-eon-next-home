@@ -41,6 +41,15 @@ def consumption_storage_mode(options) -> str:
 
 # Per fuel, how far a full re-import has got, so a failed one resumes there
 CONF_BACKFILL_PROGRESS = "backfill_progress"
+# Independent of recorder/schema versions: one repair pass for existing stores.
+CONF_INTERVAL_RECOVERY_VERSION = "interval_recovery_version"
+CONF_INTERVAL_RECOVERY_PROGRESS = "interval_recovery_progress"
+CONF_INTERVAL_HOURLY_RECOVERY_VERSION = "interval_hourly_recovery_version"
+CONF_INTERVAL_HOURLY_RECOVERY_PROGRESS = "interval_hourly_recovery_progress"
+INTERVAL_RECOVERY_VERSION = 1
+# Bound extra supplier requests even when a batch has many real meter gaps.
+MAX_GAP_RECOVERY_QUERIES = 8
+MAX_RECOVERABLE_GAP_HOURS = 2
 
 # Polling interval — configurable via the integration's options flow
 CONF_SCAN_INTERVAL = "scan_interval"

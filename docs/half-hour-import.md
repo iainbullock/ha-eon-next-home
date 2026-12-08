@@ -36,6 +36,42 @@ No retention purge is performed. `backfill_complete` means the initial query
 walk finished, not that the supplier supplied every expected interval or cost.
 `readings_through` is the latest stored interval end, not a completeness promise.
 
+## DST gap recovery (development fix)
+
+Live investigation of the testing release found a supplier response anomaly:
+the complete 25 October 2026 London-day query returned 49 intervals, omitting
+01:00–01:30 GMT, but a request for that exact UTC half-hour returned its reading.
+Therefore a missing interval in a wide response is not necessarily absent meter
+data. This development fix recovers small internal gaps in electricity imports
+when Half-hour only or Both is selected; Hourly only retains its existing path.
+
+Recovery walks UTC instants, preserving both autumn folds and the 46-interval
+spring day. Only gaps bracketed by received readings, at most two hours wide,
+are probed. Each query asks for one exact half-hour; only matching boundaries
+are accepted. There are at most eight extra recovery requests per property per
+weekly batch, paced one second apart. Larger gaps, empty days and periods beyond
+received supply boundaries are not scanned or filled with invented zeros.
+An unavailable reading remains visibly missing; a recovered missing cost remains
+pending. Boundary context overlaps by half an hour between batches but is
+filtered before tallying/writing, avoiding double counting.
+
+Existing opt-in stores get one resumable repair pass over the existing 730-day
+history horizon. This revisits the October gap even when it lies outside the
+normal three-day overlap. Progress commits a batch at a time. In Both mode,
+the repaired source also recomputes the hourly values and later cumulative sums;
+there is no recorder deletion. Independent store and hourly recovery versions
+and cursors prevent a Half-hour only repair from certifying old hourly sums.
+Switching later to Both runs or resumes the corresponding hourly repair.
+No database schema change is required. The version markers certify a completed
+repair pass, not universal completeness of supplier data; inspect gap flags.
+
+540 local regression tests passed on Python 3.14.10 / HA 2026.10.4, including
+the query-width anomaly, request limits, pending costs, repeated imports,
+weekly boundaries, interruption/resume and mode-transition safety. Ruff check,
+format and whitespace checks also passed. This fix has not been published or
+installed: the existing 1.6.0.post1 release/tag remains unchanged. A distinct
+reviewed release and approved installation are needed for live repair.
+
 ## Consumption storage mode
 
 Choose **Consumption storage mode** in the integration options:
