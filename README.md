@@ -52,9 +52,9 @@ generated primarily using OpenAI Codex under my direction. I specified the
 required behaviour and reviewed the proposed approach and automated test
 results. I have not independently reviewed every implementation detail.
 
-Automated regression tests and lint/format checks pass locally. These changes
-have been checked in the earlier 1.6.0.post1 pre-release against my live Home
-Assistant instance and real supplier data. Those checks identified the DST gap
+Automated regression tests and lint/format checks pass locally. The earlier
+1.6.0.post1 pre-release was checked against my live Home Assistant instance
+and real supplier data. Those checks identified the DST gap
 addressed here; this new DST repair still needs live validation after updating. This does not establish compatibility with other
 setups. See the [validation and migration notes](docs/half-hour-import.md) for
 scope and limitations. This statement applies to the fork modifications;
