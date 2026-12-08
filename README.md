@@ -22,6 +22,18 @@
 
 ---
 
+## Fork pre-release
+
+This is [iainbullock's fork](https://github.com/iainbullock/ha-eon-next-home) of
+[Callum Everatt's original integration](https://github.com/callumeveratt/ha-eon-next-home).
+The original author and contributors retain credit for the integration.
+
+Testing release **1.6.0.post1** is a GitHub pre-release based on upstream v1.6.0.
+In Marketplace, select **E.ON Next Home (iainbullock fork)** and the exact release
+version. Read [installation and rollback](docs/fork-installation.md) first,
+especially if the original integration is already installed. The integration
+domain and entity naming remain unchanged; do not install competing sources.
+
 ## Half-hour import development
 
 This fork branch adds a separate supplier interval store, a date-based WebSocket
@@ -29,7 +41,7 @@ query and an opt-in consumption storage mode while retaining energy and EV
 sensors. Hourly only is the default; Half-hour only and Both enable the new store.
 See [Half-hour import data](docs/half-hour-import.md) for the API,
 dashboard design and migration review gates. This is development work based on
-v1.6.0; no release or live migration is implied. Original integration credit
+v1.6.0; the pre-release has not been live-validated. Original integration credit
 remains with Callum Everatt and contributors.
 
 ## Development approach and validation

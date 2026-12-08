@@ -192,4 +192,5 @@ git diff --check
 
 No live HA installation, actual supplier backfill/totals comparison, dashboard
 edit or physical test was performed. Those remain separate migration gates.
-The manifest retains 1.6.0 during development; this is not a published release.
+The fork package identifies itself as 1.6.0.post1, a testing pre-release based
+on upstream v1.6.0. See [installation and rollback](fork-installation.md).
