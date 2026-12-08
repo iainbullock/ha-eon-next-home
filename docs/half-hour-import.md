@@ -65,7 +65,7 @@ Switching later to Both runs or resumes the corresponding hourly repair.
 No database schema change is required. The version markers certify a completed
 repair pass, not universal completeness of supplier data; inspect gap flags.
 
-540 local regression tests passed on Python 3.14.10 / HA 2026.10.4, including
+541 local regression tests passed on Python 3.14.10 / HA 2026.10.4, including
 the query-width anomaly, request limits, pending costs, repeated imports,
 weekly boundaries, interruption/resume and mode-transition safety. Ruff check,
 format and whitespace checks also passed. The fix is packaged in 1.6.0.post2 for live validation. The existing
@@ -207,7 +207,7 @@ be proposed:
 
 ## Automated validation — 8 December 2026
 
-540 tests passed locally under Linux (WSL on the laptop), Python 3.14.10,
+541 tests passed locally under Linux (WSL on the laptop), Python 3.14.10,
 Home Assistant 2026.10.4 and pytest-homeassistant-custom-component 0.13.375.
 Ruff 0.17.6 check/format and `git diff --check` also passed.
 
