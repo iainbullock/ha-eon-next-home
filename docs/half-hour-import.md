@@ -68,9 +68,9 @@ repair pass, not universal completeness of supplier data; inspect gap flags.
 540 local regression tests passed on Python 3.14.10 / HA 2026.10.4, including
 the query-width anomaly, request limits, pending costs, repeated imports,
 weekly boundaries, interruption/resume and mode-transition safety. Ruff check,
-format and whitespace checks also passed. This fix has not been published or
-installed: the existing 1.6.0.post1 release/tag remains unchanged. A distinct
-reviewed release and approved installation are needed for live repair.
+format and whitespace checks also passed. The fix is packaged in 1.6.0.post2 for live validation. The existing
+1.6.0.post1 tag remains unchanged. Update this fork in place using the
+[installation instructions](fork-installation.md); do not delete either store.
 
 ## Consumption storage mode
 
@@ -228,5 +228,5 @@ git diff --check
 
 No live HA installation, actual supplier backfill/totals comparison, dashboard
 edit or physical test was performed. Those remain separate migration gates.
-The fork package identifies itself as 1.6.0.post1, a testing pre-release based
+The fork package identifies itself as 1.6.0.post2, a testing pre-release based
 on upstream v1.6.0. See [installation and rollback](fork-installation.md).

@@ -1,93 +1,123 @@
-# Fork installation and rollback
+# Fork installation, updates and rollback
 
-## Release identity
+Repository: https://github.com/iainbullock/ha-eon-next-home .
+Marketplace name: **E.ON Next Home (iainbullock fork)**.
+Testing version: **1.6.0.post2**, a GitHub pre-release based on upstream v1.6.0.
+Integration domain: `eon_next_home`, unchanged. Entity naming and unique-ID
+algorithms are unchanged. Original integration credit remains with Callum
+Everatt and contributors.
 
-- Repository: https://github.com/iainbullock/ha-eon-next-home
-- Marketplace name: **E.ON Next Home (iainbullock fork)**
-- Testing version: **1.6.0.post1**, marked as a GitHub pre-release
-- Baseline: upstream v1.6.0, `cb5a1352486df55e1221a1b773cb4c8af0b680fb`
-- Integration domain: `eon_next_home`, unchanged
-- Integration/entity device names and unique-ID algorithms: unchanged
+## Updating an existing installation of this fork
 
-This is not an upstream release or a catalog submission. The release is made
-from a dedicated `release/1.6.0.post1` branch so fork packaging is kept separate
-from the feature branch. The fork's default master may contain newer upstream
-work that is not in this package. Select the published release explicitly;
-do not install a default-branch commit as a substitute.
+This is the path for an installation already on **1.6.0.post1** from
+**iainbullock/ha-eon-next-home**. It is a package update, not a migration between
+repositories. **Do not remove the E.ON account setup, uninstall the fork, or
+delete recorder/interval data.** Retaining the setup preserves its registry IDs,
+options and automation references.
 
-## Add the repository and select the version
+1. Make and retain a private, restorable HA backup covering configuration,
+   registries, the integration, Marketplace ownership, recorder and the interval
+   store under `.storage/eon_next_home_intervals_<entry_id>.sqlite3`. Keep it
+   outside Git/chat. Retain any original private statistics export for comparison.
+2. In Marketplace, open this fork and keep its **Pre-release** switch on. Use the
+   update offered for **1.6.0.post2**, or **Install another version** to select
+   that exact newer testing release if necessary. Check the repository owner;
+   do not select the original upstream repository or a default-branch commit.
+3. Install the update in place. Restart Home Assistant when Marketplace asks.
+   Do not re-add the E.ON account unless its setup is actually absent.
+4. Verify installed version **1.6.0.post2**, the existing account loaded, entity
+   IDs unchanged, and tariff/EV states and automation references valid. The
+   package update retains your selected storage mode; an existing **Both**
+   selection is not reset to Hourly only.
+5. Leave **Both** selected for the first comparison trial. This version starts
+   a one-time, resumable historical repair using bounded supplier requests. It
+   revisits old gaps and corrects hourly values and cumulative sums without
+   deleting history. Readings/stale sensors may be temporarily unknown after
+   reload while the import completes; wait and inspect progress before judging
+   the final states. Do not repeatedly reinstall or restart during backfill.
+6. Verify 25 October 2026 has **50** intervals, including both local 01:00 folds
+   with different UTC offsets; 29 March has **46**. Compare the stored data
+   against current hourly statistics with the same UTC boundaries. Genuine
+   gaps/pending costs must remain explicit, and another import must not duplicate
+   data. Keep standing charge out of the supplier usage-cost comparison.
+7. After that comparison passes, test **Half-hour only**: verify new intervals
+   and useful sensors keep updating while hourly statistics stop advancing.
+   Switch to Both again and verify catch-up without duplicate data. Changing
+   modes reloads the entry; it does not require uninstalling or deleting history.
 
-Under **Settings > Marketplace**, use **Add from link** and enter the repository
-URL above. A GitHub connection may be required. Open the added fork repository.
-On its Marketplace device page under **Settings > Devices & services >
-Marketplace**, enable the disabled **Pre-release** entity if needed, then turn
-on its switch. Use **Install another version** if necessary and select exactly
-**1.6.0.post1**; a pre-release switch being off is not proof that Marketplace
-cannot offer a default-branch build.
+Recorder cleanup is not part of this update or these tests. Any later removal
+of the two electricity statistic series needs a separate reviewed proposal and
+approval after accepting the real-data comparison.
 
-If the upstream integration is already installed, adding the repository is
-preparation only. Do not proceed to source replacement until the next section
-has been completed. This guide does not claim a verified one-click transfer
-between two community repositories sharing a domain.
+## New installation with neither repository installed
 
-## Existing upstream installations: preserve the setup first
+Go to **Settings > Marketplace > Add from link** and add the repository URL
+above. Connect GitHub if requested. On this repository's Marketplace device page
+under **Settings > Devices & services > Marketplace**, enable its disabled
+Pre-release entity if needed, then turn the switch on. Select exactly
+**1.6.0.post2** and install. Restart when requested.
 
-The integration controls EV preferences as well as exposing tariff/energy data.
-Before a maintenance window, take a restorable private HA backup covering
-configuration entries, device/entity registries, the original integration,
-Marketplace ownership, dashboard/automation references and recorder history.
-Keep credentials in the private backup; do not export them to Git or chat.
-Record the original installed version, account/setup identity and exact entity
-IDs/unique IDs, disabled states, options and current EV preferences without
-publishing account details. Preserve an original private hourly-statistics export
-before the new store is backfilled if totals will be compared later.
+Add **E.ON Next Home** under **Settings > Devices & services > Add integration**
+and enter your E.ON API key in the supported setup form. Do not put the key in
+Git/chat. A new setup defaults to **Hourly only**; choose Both in its options
+when ready for a comparative half-hour trial. Wait for initial import to finish
+before assessing Readings Up To/Readings Stale or Previous Day values.
 
-Marketplace's documented uninstall path requires removing configured integration
-setups and warns that devices/entities are deleted. Therefore do not select
-**Delete and uninstall**, remove the E.ON setup, or assume re-adding it preserves
-all entity IDs and automation references. The source-switch procedure needs
-review against the actual installed setup and a tested restoration plan first.
-If the UI requires setup deletion, stop before confirming it. No `.storage`
-ownership edits or credential extraction are part of this procedure.
+The custom Supplier import dashboard tab is still a design, not an included
+card or an automatic dashboard edit. [The data/query guide](half-hour-import.md)
+describes the supported date query and completeness flags.
 
-After that review, perform only the agreed source-replacement procedure. Only
-one repository should own/update the `eon_next_home` files. Do not leave upstream
-and fork independently offering updates for the same installed domain. Restart
-HA when Marketplace requests it, then verify the manifest version and loaded
-setup, entity IDs, automations and selected storage mode. Do not run test EV
-control actions merely to verify installation.
+## Switching from the original upstream repository
 
-## First run and comparison
+Use this section only if Marketplace still tracks
+**callumeveratt/ha-eon-next-home** as installed. Do not repeat these removal steps
+when updating an already-installed iainbullock fork.
 
-The default is **Hourly only**, retaining the existing storage behavior without
-creating or reading an interval database. Existing upstream options continue to
-use that default. Once installation and backups are verified, choose **Both**
-under the integration's options for a comparative trial. This reloads the entry
-and begins a bounded historical import; it does not restart HA. Wait for backfill
-to finish, inspect gaps/pending costs and compare matched UTC windows as described
-in [the half-hour guide](half-hour-import.md). Both can reconcile older hourly
-statistics while populating the independent store, hence the original export.
+Marketplace may block fork installation with:
+**The eon_next_home directory belongs to callumeveratt/ha-eon-next-home.**
+Adding the fork does not transfer ownership. Both repositories target the same
+folder, and no verified one-click source transfer is assumed.
 
-The date-based query is available in Half-hour only/Both. The proposed custom
-dashboard tab is a design, not an included card or automatic dashboard edit.
-Useful EV, tariff, Previous Day and Readings Stale sensors remain active in all
-modes. No recorder series are deleted by installing or switching modes.
+1. Take a restorable private HA backup. Record entity IDs/unique IDs, devices,
+   disabled states, options, related automation/dashboard references and current
+   EV preferences. Preserve recorder history and any original private export.
+2. During an agreed maintenance window, remove the original E.ON integration
+   setup and uninstall its original package using Marketplace's supported UI.
+   **Removing the setup deletes its registered devices/entities.** It is not a
+   harmless stop-tracking operation. Never delete the recorder database as part
+   of this step. Do not edit live Marketplace `.storage` records to bypass it.
+3. Install this fork's exact pre-release as described above and restart when
+   requested. **Re-add the E.ON account** using the supported integration setup
+   form; installing the package alone does not recreate the removed account.
+4. Verify the account is loaded and review re-created entity IDs and automation
+   references before relying on them. Repair any changed references; do not
+   assume all registry/device IDs survive removal. Verify only the fork owns the
+   installed files/offers updates, and wait for initial history import to finish.
+5. Choose Both for the comparative trial and follow the verification steps in
+   the update section. No EV control actions are needed simply to test setup.
+
+The maintainer's first fork migration confirmed that uninstalling removed the
+account setup; manually re-adding restored 30 registered entities and matching
+scoped automation/template/dashboard references. This is one installation's
+experience, not a guarantee for every setup. Its original recorder data remained
+available for comparison.
 
 ## Rollback
 
-To stop the new interval behavior while keeping the tested fork installed,
-select **Hourly only**. Existing interval data is retained untouched; this is a
-behavioral rollback, not a package downgrade or restoration of previous hourly
-values. Re-enabling Both uses the store's watermark to close disabled-period gaps.
+To stop the new interval behaviour while retaining the fork, select **Hourly
+only**. Both histories remain present; it stops accessing/updating the interval
+store. This is a behaviour rollback, not restoration of earlier hourly totals.
 
-If the package or integration setup fails, restore the pre-migration backup
-using the agreed HA restoration procedure, including configuration/registry and
-Marketplace ownership consistency; do not rely on **Install another version**
-as a general downgrade method. Verify original package version, entities,
-automation enabled status and settings. Do not delete recorder or the interval
-database as a troubleshooting shortcut.
+For a failed package/configuration migration, restore the pre-update backup
+using the agreed HA restoration procedure, keeping package, setup/registries and
+Marketplace ownership consistent. Do not assume selecting an older package
+version is a complete rollback. Verify version, entities, automation state and
+settings after restoration; do not delete either database as troubleshooting.
 
-Official references checked on 8 December 2026:
+Release source is the dedicated `release/1.6.0.post2` branch. Fork master may
+contain other upstream work not covered by this release. Select the release
+explicitly. The previous 1.6.0.post1 tag remains unchanged.
 
-- [Marketplace: versions, pre-releases, uninstalling and custom repositories](https://www.home-assistant.io/integrations/marketplace/)
-- [Marketplace version and manifest requirements](https://contributors.home-assistant.io/marketplace/how-it-works/)
+Official references: [Marketplace installation, updates, pre-releases and
+uninstalling](https://www.home-assistant.io/integrations/marketplace/) and
+[version/manifest requirements](https://contributors.home-assistant.io/marketplace/how-it-works/).

@@ -28,9 +28,10 @@ This is [iainbullock's fork](https://github.com/iainbullock/ha-eon-next-home) of
 [Callum Everatt's original integration](https://github.com/callumeveratt/ha-eon-next-home).
 The original author and contributors retain credit for the integration.
 
-Testing release **1.6.0.post1** is a GitHub pre-release based on upstream v1.6.0.
+Testing release **1.6.0.post2** is a GitHub pre-release based on upstream v1.6.0.
 In Marketplace, select **E.ON Next Home (iainbullock fork)** and the exact release
-version. Read [installation and rollback](docs/fork-installation.md) first,
+version. **Already using this fork? Update in place; do not uninstall the setup
+or delete recorder data.** Read [installation and rollback](docs/fork-installation.md) first,
 especially if the original integration is already installed. The integration
 domain and entity naming remain unchanged; do not install competing sources.
 
@@ -52,8 +53,9 @@ required behaviour and reviewed the proposed approach and automated test
 results. I have not independently reviewed every implementation detail.
 
 Automated regression tests and lint/format checks pass locally. These changes
-have not yet been installed or tested against my live Home Assistant instance
-or real supplier readings. This does not establish compatibility with other
+have been checked in the earlier 1.6.0.post1 pre-release against my live Home
+Assistant instance and real supplier data. Those checks identified the DST gap
+addressed here; this new DST repair still needs live validation after updating. This does not establish compatibility with other
 setups. See the [validation and migration notes](docs/half-hour-import.md) for
 scope and limitations. This statement applies to the fork modifications;
 the original integration remains the work of its credited contributors.
