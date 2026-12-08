@@ -22,6 +22,15 @@
 
 ---
 
+## Half-hour import development
+
+This fork branch adds a separate supplier interval store, a date-based WebSocket
+query and an option to disable hourly recorder writes while retaining energy and
+EV sensors. See [Half-hour import data](docs/half-hour-import.md) for the API,
+dashboard design and migration review gates. This is development work based on
+v1.6.0; no release or live migration is implied. Original integration credit
+remains with Callum Everatt and contributors; fork changes used Codex assistance.
+
 ## Features
 
 ### ⚡ Energy dashboard

@@ -19,6 +19,8 @@ CONF_NAME_DEVICE_AFTER_VEHICLE = "name_device_after_vehicle"
 DEVICE_NAME = "E.ON Next"
 CONF_STATISTICS_VERSION = "statistics_version"
 # Per fuel, how far a full re-import has got, so a failed one resumes there
+CONF_HOURLY_STATISTICS = "hourly_statistics"
+
 CONF_BACKFILL_PROGRESS = "backfill_progress"
 
 # Polling interval — configurable via the integration's options flow

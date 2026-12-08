@@ -1110,6 +1110,7 @@ async def test_a_later_import_overlaps_the_last_statistic_and_continues_its_sums
     hass: HomeAssistant,
 ) -> None:
     coord = _consumption(hass)
+    await coord.intervals.async_complete("electricity", T0)
     early_end = T0 + timedelta(days=5)
     late_end = T0 + timedelta(days=9)
     coord._async_iter_readings = _batches(
@@ -1147,6 +1148,7 @@ async def test_a_resumed_full_import_continues_from_its_saved_progress(
         hass, **{CONF_BACKFILL_PROGRESS: {"electricity": "2026-10-14T00:00:00+00:00"}}
     )
     coord = _consumption(hass, entry=entry)
+    await coord.intervals.async_complete("electricity", T0)
     coord._async_iter_readings = _batches()
     coord._async_sums_before = AsyncMock(return_value={})
     instance, job = _instance({})

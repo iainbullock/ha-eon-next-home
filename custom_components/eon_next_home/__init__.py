@@ -31,6 +31,7 @@ from .const import (
 from .coordinator import EonNextEVCoordinator, vehicle_link_issue_id
 from .energy import EonNextConsumptionCoordinator, EonNextData, EonNextTariffCoordinator
 from .history import EonNextChargingHistoryCoordinator
+from .intervals import async_register_interval_query
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -98,6 +99,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         schema=REPLAN_SCHEMA,
         supports_response=SupportsResponse.OPTIONAL,
     )
+    async_register_interval_query(hass)
     return True
 
 

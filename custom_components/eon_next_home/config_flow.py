@@ -24,6 +24,7 @@ from .const import (
     CONF_ACCOUNT_NUMBER,
     CONF_ADAPTIVE_POLLING,
     CONF_DEVICE_ID,
+    CONF_HOURLY_STATISTICS,
     CONF_NAME_DEVICE_AFTER_VEHICLE,
     CONF_SCAN_INTERVAL,
     CONF_TOKEN,
@@ -238,6 +239,12 @@ class EonNextHomeOptionsFlow(config_entries.OptionsFlow):
                         default=current_interval,
                     ): vol.All(vol.Coerce(int), vol.Range(min=MIN_SCAN_INTERVAL)),
                     vol.Required(CONF_ADAPTIVE_POLLING, default=current_adaptive): bool,
+                    vol.Required(
+                        CONF_HOURLY_STATISTICS,
+                        default=self.config_entry.options.get(
+                            CONF_HOURLY_STATISTICS, True
+                        ),
+                    ): bool,
                 }
             ),
         )

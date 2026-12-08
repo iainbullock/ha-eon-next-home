@@ -19,3 +19,7 @@ scripts/probe/output/
 htmlcov/
 mutants/
 .pytest_cache/
+
+# Local interval databases and supplier exports (never publish personal data)
+*.sqlite3
+*.sqlite3-*
