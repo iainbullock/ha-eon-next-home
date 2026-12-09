@@ -16,5 +16,5 @@
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/iainbullock/ha-eon-next-home/issues",
   "requirements": [],
-  "version": "1.6.0.post2"
+  "version": "1.7.0.post1"
 }

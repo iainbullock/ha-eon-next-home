@@ -1401,7 +1401,7 @@ async def test_update_recovers_when_the_stored_id_is_rejected(make_coord) -> Non
 
 
 async def test_update_treats_an_account_with_no_ev_as_having_no_devices(
-    make_coord,
+    make_coord, caplog
 ) -> None:
     """Energy-only customers: Kraken has no device to find, which is not a failure."""
     coord = make_coord(
@@ -1415,12 +1415,19 @@ async def test_update_treats_an_account_with_no_ev_as_having_no_devices(
             "GraphQL errors: Unable to find device for given account."
         )
     )
-    with patch.object(coord, "async_graphql_query", q):
+    with (
+        caplog.at_level(logging.DEBUG, logger=coord_mod.__name__),
+        patch.object(coord, "async_graphql_query", q),
+    ):
         data = await coord._async_update_data()
     assert data["devices"] == []
     assert data["flexPlannedDispatches"] == []
     assert data["plannedDispatches"] == []
     q.assert_awaited_once()
+    assert (
+        "No EV device on the account (GraphQL errors: Unable to find device "
+        "for given account.)"
+    ) in caplog.messages
     coord.data = data
     assert coord.has_ev is False
     assert coord.ev_device_id is None
@@ -1891,7 +1898,7 @@ async def test_setup_registers_the_coordinators_for_the_platforms(
     assert data.tariffs.account_number == ACCOUNT
     assert data.consumption.account_number == ACCOUNT
     assert (
-        hass.states.get("sensor.e_on_next_energy_electricity_current_rate") is not None
+        hass.states.get("sensor.e_on_next_electricity_meter_current_rate") is not None
     )
     # The statistics import is a named background task, and a do-nothing listener keeps
     # its coordinator polling even when no entity listens
@@ -2165,6 +2172,8 @@ async def test_an_account_with_no_ev_still_sets_up_without_ev_entities(
     stored = hass.data[DOMAIN][entry.entry_id]
     assert stored.ev.has_ev is False
     assert stored.history is None
+    # The balance and payments don't need a car
+    assert stored.account is not None
     # Only the energy entities exist: nothing hangs off the EV
     registered = er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)
     assert registered, "the energy entities should still be created"
@@ -2232,6 +2241,37 @@ async def test_setup_wires_up_the_charging_history_coordinator(
     assert stored.history.hass is hass
     assert stored.history._ev is stored.ev
     assert f"{DOMAIN}_charging_history" in names
+
+
+@patch("custom_components.eon_next_home.energy.asyncio.sleep", _no_sleep)
+async def test_setup_reads_the_account_balance_in_the_background(
+    recorder_mock, hass, enable_custom_integrations
+) -> None:
+    from homeassistant.config_entries import ConfigEntry
+
+    from custom_components.eon_next_home.account import EonNextAccountCoordinator
+
+    entry = _integration_entry(hass)
+    names = []
+    original = ConfigEntry.async_create_background_task
+
+    def spy(self, hass_, target, name, *args, **kwargs):
+        names.append(name)
+        return original(self, hass_, target, name, *args, **kwargs)
+
+    with patch.object(ConfigEntry, "async_create_background_task", spy):
+        assert await _set_up(hass, entry, _KrakenEV())
+
+    stored = hass.data[DOMAIN][entry.entry_id]
+    assert isinstance(stored.account, EonNextAccountCoordinator)
+    assert stored.account._ev is stored.ev
+    assert f"{DOMAIN}_account" in names
+    assert stored.account.data["balance"] == 123.45
+    # On the energy device, beside the tariffs
+    balance = hass.states.get("sensor.e_on_next_energy_account_balance")
+    assert balance is not None and balance.state == "123.45"
+    renewal = hass.states.get("binary_sensor.e_on_next_energy_tariff_renewal_available")
+    assert renewal is not None and renewal.state == "on"
 
 
 async def test_a_gateway_timeout_on_an_odd_number_of_hours_splits_on_a_whole_hour(

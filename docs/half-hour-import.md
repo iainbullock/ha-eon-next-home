@@ -1,7 +1,7 @@
 # Half-hour electricity import data
 
-This development branch is based on upstream v1.6.0, commit
-`cb5a1352486df55e1221a1b773cb4c8af0b680fb`. Credit for the integration and
+This fork release is based on upstream v1.7.0, commit
+`8c2bc49420851fcb774cccf9a1ef34abbac59070`. Credit for the integration and
 supplier API implementation remains with Callum Everatt and contributors.
 The half-hour changes were developed with OpenAI Codex assistance.
 
@@ -230,3 +230,27 @@ No live HA installation, actual supplier backfill/totals comparison, dashboard
 edit or physical test was performed. Those remain separate migration gates.
 The fork package identifies itself as 1.6.0.post2, a testing pre-release based
 on upstream v1.6.0. See [installation and rollback](fork-installation.md).
+
+
+## Upstream v1.7.0 integration — 9 December 2026
+
+1.7.0.post1 retains the verified storage/DST implementation and repair version
+markers. Upgrading from 1.6.0.post2 preserves the config entry, interval database,
+selected mode and completed repair checkpoints. It does not require uninstall,
+data deletion, or switching from Half-hour only to Both. New supplier data is
+still needed to finish the Half-hour only isolation trial; keep the saved hourly
+baseline for that comparison.
+
+Integrated upstream rate-limit handling retains last good readings while
+reporting last_import_succeeded=false. Local store failures remain actual import
+failures and cannot be hidden as a successful rate-limited poll. Cursor selection
+was separated from batch persistence to meet upstream's complexity gate while
+keeping the recorder commit-before-checkpoint barrier intact.
+
+The 809-test combined suite covers No Plan turning on after a fresh 15-minute
+grace-period poll during Half-hour only mode without recorder access, existing
+entity-ID preservation across meter-device migration, electricity-only operation,
+all prior DST/repair/idempotence cases, and upstream account/meter/EV features.
+Local test run: Python3.14.10, HA2026.10.4, 96% statement/branch combined coverage.
+Ruff and upstream CRAP<=30 quality gate pass (import routine26, cursor helper23.1).
+The merged release still needs live validation after the user updates.

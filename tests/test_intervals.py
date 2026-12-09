@@ -4,6 +4,7 @@ from datetime import UTC, date, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.update_coordinator import UpdateFailed
 from homeassistant.util import dt as dt_util
 from test_energy import FakeKraken, _half_hours, _no_sleep, _setup
@@ -105,7 +106,11 @@ async def test_disabled_hourly_keeps_sensors_and_store(
         assert data.consumption.previous_day["electricity"].kwh == 24
         assert (
             hass.states.get(
-                "binary_sensor.e_on_next_energy_electricity_readings_stale"
+                er.async_get(hass).async_get_entity_id(
+                    "binary_sensor",
+                    DOMAIN,
+                    f"{data.ev.account_number}_electricity_readings_stale",
+                )
             ).state
             == "off"
         )

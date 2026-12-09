@@ -14,7 +14,7 @@ import sqlite3
 from collections import defaultdict
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field, replace
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 
@@ -33,6 +33,7 @@ from homeassistant.components.recorder.statistics import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import UnitOfEnergy
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
@@ -51,6 +52,7 @@ from .const import (
     DOMAIN,
     GATEWAY_TIMEOUT_STATUSES,
     INTERVAL_RECOVERY_VERSION,
+    ISSUE_TARIFF_ENDING,
     MAX_GAP_RECOVERY_QUERIES,
     MAX_RECOVERABLE_GAP_HOURS,
     MEASUREMENT_FILTERS,
@@ -64,14 +66,17 @@ from .const import (
     STORAGE_BOTH,
     STORAGE_HALF_HOURLY,
     STORAGE_HOURLY,
+    TARIFF_ENDING_WARNING_DAYS,
     TARIFF_SCAN_INTERVAL,
     consumption_storage_mode,
 )
-from .coordinator import EonNextEVCoordinator
+from .coordinator import RATE_LIMIT_ERROR, EonNextEVCoordinator, RidesOutBlips
 from .intervals import IntervalStore
 
 if TYPE_CHECKING:
+    from .account import EonNextAccountCoordinator
     from .history import EonNextChargingHistoryCoordinator
+    from .meter_info import EonNextMeterInfoCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -88,6 +93,15 @@ class EonNextData:
     consumption: EonNextConsumptionCoordinator
     # Charging sessions and completed slots (history.py)
     history: EonNextChargingHistoryCoordinator | None = None
+    # Smart meter make, model and firmware (meter_info.py)
+    meter_info: EonNextMeterInfoCoordinator | None = None
+    # Balance and payments (account.py)
+    account: EonNextAccountCoordinator | None = None
+
+
+def meter_identifier(account_number: str, fuel: str) -> tuple[str, str]:
+    """Device registry identifier for a fuel's meter."""
+    return (DOMAIN, f"{account_number}_{fuel}_meter")
 
 
 # ── Tariffs ────────────────────────────────────────────────────────────────────
@@ -114,6 +128,21 @@ class FuelTariff:
     standing_charge: float | None  # GBP/day, VAT included
     unit_rate: float | None = None  # GBP/kWh, for single-rate tariffs
     windows: list[RateWindow] = field(default_factory=list)  # time-of-use tariffs
+    ends: datetime | None = None  # when the agreement ends; None if open-ended
+    renewed: bool = False  # E.ON holds a later agreement for this fuel
+
+    @property
+    def last_day(self) -> date | None:
+        """The last day the agreement covers, in Home Assistant's time zone.
+
+        Agreements end at midnight, so that's the day before `ends`.
+        """
+        if self.ends is None:
+            return None
+        ends = dt_util.as_local(self.ends)
+        return (
+            ends.date() - timedelta(days=1) if ends.time() == time.min else ends.date()
+        )
 
     @property
     def is_time_of_use(self) -> bool:
@@ -147,18 +176,23 @@ def _pence_to_pounds(value: Any) -> float | None:
     return None if value is None else round(float(value) / 100, 7)
 
 
-def _parse_tariff(fuel: str, agreements: list[dict[str, Any]]) -> FuelTariff | None:
-    """Pick the active import agreement and convert it to a FuelTariff."""
-    tariff = next(
-        (
-            a["tariff"]
-            for a in agreements
-            if a.get("tariff") and not a["tariff"].get("isExport")
-        ),
+def _parse_tariff(
+    fuel: str,
+    agreements: list[dict[str, Any]],
+    all_agreements: list[dict[str, Any]] | None = None,
+) -> FuelTariff | None:
+    """Pick the active import agreement and convert it to a FuelTariff.
+
+    all_agreements (past, active and future) is only used to tell whether a
+    follow-on agreement already exists for when the active one ends.
+    """
+    agreement = next(
+        (a for a in agreements if a.get("tariff") and not a["tariff"].get("isExport")),
         None,
     )
-    if tariff is None:
+    if agreement is None:
         return None
+    tariff = agreement["tariff"]
 
     tariff_type = tariff.get("__typename", "GasTariffType" if fuel == "gas" else "")
     parsed = FuelTariff(
@@ -172,16 +206,24 @@ def _parse_tariff(fuel: str, agreements: list[dict[str, Any]]) -> FuelTariff | N
     )
     for rate in tariff.get("unitRates") or []:
         start = dt_util.parse_datetime(
-            rate.get("validFrom") or ""
-        )  # pragma: no mutate: parse_datetime("") and ("XXXX") are both None
+            rate.get("validFrom")
+            or ""  # pragma: no mutate: parse_datetime("") and ("XXXX") are both None
+        )
         end = dt_util.parse_datetime(
-            rate.get("validTo") or ""
-        )  # pragma: no mutate: parse_datetime("") and ("XXXX") are both None
+            rate.get("validTo")
+            or ""  # pragma: no mutate: parse_datetime("") and ("XXXX") are both None
+        )
         if start and end and rate.get("value") is not None:
             parsed.windows.append(
                 RateWindow(start, end, _pence_to_pounds(rate["value"]))
             )
     parsed.windows.sort(key=lambda w: w.start)
+    parsed.ends = dt_util.parse_datetime(
+        agreement.get("validTo")
+        or ""  # pragma: no mutate: parse_datetime("") and ("XXXX") are both None
+    )
+    if parsed.ends:
+        parsed.renewed = any(_starts_by(a, parsed.ends) for a in all_agreements or [])
 
     if parsed.unit_rate is None and not parsed.windows:
         # Day/night and other multi-register tariffs don't say when each rate applies
@@ -194,8 +236,29 @@ def _parse_tariff(fuel: str, agreements: list[dict[str, Any]]) -> FuelTariff | N
     return parsed
 
 
-class EonNextTariffCoordinator(DataUpdateCoordinator[dict[str, FuelTariff | None]]):
-    """Fetches the active electricity and gas tariffs."""
+def _starts_by(agreement: dict[str, Any], ends: datetime) -> bool:
+    """Whether this is an import agreement that starts once `ends` has come."""
+    if agreement.get("isRevoked") or (agreement.get("tariff") or {}).get("isExport"):
+        return False
+    start = dt_util.parse_datetime(
+        agreement.get("validFrom")
+        or ""  # pragma: no mutate: parse_datetime("") and ("XXXX") are both None
+    )
+    return start is not None and start >= ends
+
+
+def tariff_ending_issue_id(account_number: str, fuel: str) -> str:
+    """The repair issue raised when this account's tariff for `fuel` is ending."""
+    return f"{ISSUE_TARIFF_ENDING}_{account_number}_{fuel}"
+
+
+class EonNextTariffCoordinator(
+    RidesOutBlips, DataUpdateCoordinator[dict[str, FuelTariff | None]]
+):
+    """Fetches the active electricity and gas tariffs.
+
+    Keeps the last tariffs through a rate limit (see RidesOutBlips).
+    """
 
     def __init__(self, hass: HomeAssistant, ev: EonNextEVCoordinator) -> None:
         """Initialise the coordinator."""
@@ -208,34 +271,95 @@ class EonNextTariffCoordinator(DataUpdateCoordinator[dict[str, FuelTariff | None
         self._ev = ev
         self.account_number = ev.account_number
         self.property_ids: list[str] = []
+        # Set once the meter details coordinator exists, so devices start with
+        # their make, model and firmware
+        self.meter_info: EonNextMeterInfoCoordinator | None = None
 
     @property
     def device_info(self) -> DeviceInfo:
-        """Return DeviceInfo for the energy supply (separate from the EV device)."""
+        """DeviceInfo for the account (balance and payments)."""
         return DeviceInfo(
             identifiers={(DOMAIN, f"{self.account_number}_energy")},
             name="E.ON Next Energy",
             manufacturer="E.ON Next",
-            model="Smart meter",
+            model="Account",
             entry_type=DeviceEntryType.SERVICE,
             configuration_url="https://home.eonnext.com",
         )
 
+    def meter_device_info(self, fuel: str) -> DeviceInfo:
+        """DeviceInfo for a fuel's meter, which holds that fuel's tariff and readings."""
+        # Only details E.ON reported, so a missing one never blanks the device.
+        # Built in one call: newer Home Assistant makes DeviceInfo a dataclass.
+        details = self.meter_info.device_details(fuel) if self.meter_info else {}
+        return DeviceInfo(
+            identifiers={meter_identifier(self.account_number, fuel)},
+            name=f"E.ON Next {fuel.capitalize()} Meter",
+            configuration_url="https://home.eonnext.com",
+            **{k: v for k, v in details.items() if v is not None},
+        )
+
     async def _async_update_data(self) -> dict[str, FuelTariff | None]:
         """Fetch the active agreements."""
-        data = await self._ev.async_graphql_query(
-            QUERY_TARIFFS, {"accountNumber": self.account_number}
-        )
+        try:
+            data = await self._ev.async_graphql_query(
+                QUERY_TARIFFS, {"accountNumber": self.account_number}
+            )
+        except UpdateFailed as err:
+            return self._ride_out(
+                err, (RATE_LIMIT_ERROR,), timedelta(minutes=TARIFF_SCAN_INTERVAL)
+            )
+        self._note_good_poll()
         account = data.get("account") or {}
         self.property_ids = [
             p["id"] for p in account.get("properties") or [] if p.get("id")
         ]
-        return {
+        tariffs = {
             "electricity": _parse_tariff(
-                "electricity", account.get("electricityAgreements") or []
+                "electricity",
+                account.get("electricityAgreements") or [],
+                account.get("allElectricityAgreements") or [],
             ),
-            "gas": _parse_tariff("gas", account.get("gasAgreements") or []),
+            "gas": _parse_tariff(
+                "gas",
+                account.get("gasAgreements") or [],
+                account.get("allGasAgreements") or [],
+            ),
         }
+        for fuel, tariff in tariffs.items():
+            self._update_ending_issue(fuel, tariff)
+        return tariffs
+
+    def _update_ending_issue(self, fuel: str, tariff: FuelTariff | None) -> None:
+        """Raise a repair in the weeks before a tariff ends with nothing to follow it.
+
+        Cleared once a follow-on agreement appears, the end date moves out of
+        the window, or the tariff has ended.
+        """
+        issue_id = tariff_ending_issue_id(self.account_number, fuel)
+        now = dt_util.utcnow()
+        if (
+            tariff
+            and tariff.ends
+            and not tariff.renewed
+            and now < tariff.ends <= now + timedelta(days=TARIFF_ENDING_WARNING_DAYS)
+        ):
+            last_day = tariff.last_day
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                issue_id,
+                is_fixable=False,
+                severity=ir.IssueSeverity.WARNING,
+                translation_key=ISSUE_TARIFF_ENDING,
+                translation_placeholders={
+                    "fuel": fuel,
+                    "tariff": tariff.display_name or "your tariff",
+                    "last_day": f"{last_day.day} {last_day:%B %Y}",
+                },
+            )
+        else:
+            ir.async_delete_issue(self.hass, DOMAIN, issue_id)
 
 
 # ── Meter readings → long-term statistics ──────────────────────────────────────
@@ -275,11 +399,13 @@ class Reading:
 
 def _parse_reading(node: dict[str, Any]) -> Reading | None:
     start = dt_util.parse_datetime(
-        node.get("startAt") or ""
-    )  # pragma: no mutate: parse_datetime("") and ("XXXX") are both None
+        node.get("startAt")
+        or ""  # pragma: no mutate: parse_datetime("") and ("XXXX") are both None
+    )
     end = dt_util.parse_datetime(
-        node.get("endAt") or ""
-    )  # pragma: no mutate: parse_datetime("") and ("XXXX") are both None
+        node.get("endAt")
+        or ""  # pragma: no mutate: parse_datetime("") and ("XXXX") are both None
+    )
     if not start or not end or start.tzinfo is None or end.tzinfo is None:
         return None
     start, end = dt_util.as_utc(start), dt_util.as_utc(end)
@@ -380,6 +506,10 @@ def _floor_hour(when: datetime) -> datetime:
     return when.replace(minute=0, second=0, microsecond=0)
 
 
+def _whole_hours(span: timedelta) -> int:
+    return int(span.total_seconds() // 3600)  # pragma: no mutate: same for x > 0
+
+
 def _is_gateway_timeout(err: UpdateFailed) -> bool:
     """Whether a failed query was E.ON's gateway timing out (502/503/504)."""
     cause = err.__cause__
@@ -389,11 +519,15 @@ def _is_gateway_timeout(err: UpdateFailed) -> bool:
     )
 
 
-class EonNextConsumptionCoordinator(DataUpdateCoordinator[dict[str, datetime | None]]):
+class EonNextConsumptionCoordinator(
+    RidesOutBlips, DataUpdateCoordinator[dict[str, datetime | None]]
+):
     """Imports half-hourly meter readings as external statistics.
 
     The data is the end of the latest imported reading per fuel, which the
     "data up to" sensors show so users can see how far behind E.ON Next is.
+    A rate limit keeps those (see RidesOutBlips): nothing new was imported,
+    so they are still right.
     """
 
     def __init__(
@@ -426,11 +560,14 @@ class EonNextConsumptionCoordinator(DataUpdateCoordinator[dict[str, datetime | N
         )
         # The latest whole day of readings per fuel, for the previous day sensors
         self.previous_day: dict[str, DayTotal] = {}
+        # Whether the last import failed, even if a rate limit was ridden out
+        # (which keeps last_update_success true): the Readings Stale sensors
+        # report it as last_import_succeeded
+        self.import_failed = False
 
-    @property
-    def device_info(self) -> DeviceInfo:
-        """Readings belong to the same energy device as the tariffs."""
-        return self._tariffs.device_info
+    def meter_device_info(self, fuel: str) -> DeviceInfo:
+        """Readings belong to the fuel's meter device, like its tariff."""
+        return self._tariffs.meter_device_info(fuel)
 
     @property
     def fuels(self) -> list[str]:
@@ -447,15 +584,27 @@ class EonNextConsumptionCoordinator(DataUpdateCoordinator[dict[str, datetime | N
                 for fuel in self.fuels:
                     latest[fuel] = await self._async_import_fuel(fuel, full)
             except (OSError, sqlite3.Error) as err:
+                # Local persistence errors must never look like a successful
+                # rate-limited poll; keep repair cursors pending for retry.
+                self.import_failed = True
                 self.update_interval = timedelta(minutes=CONSUMPTION_RETRY_INTERVAL)
                 raise UpdateFailed("Unable to persist supplier intervals") from err
-            except UpdateFailed:
+            except UpdateFailed as err:
                 # Progress is saved a week at a time, so an hour from now the
                 # import carries on from where it stopped rather than waiting
                 # a full day to try again
                 self.update_interval = timedelta(minutes=CONSUMPTION_RETRY_INTERVAL)
-                raise
+                self.import_failed = True
+                kept = self._ride_out(
+                    err,
+                    (RATE_LIMIT_ERROR,),
+                    timedelta(minutes=CONSUMPTION_SCAN_INTERVAL),
+                )
+                # A fuel imported before the rate limit shows its new readings
+                return {**kept, **latest}
             self.update_interval = timedelta(minutes=CONSUMPTION_SCAN_INTERVAL)
+            self.import_failed = False
+            self._note_good_poll()
             # Half-hour imports cannot certify an hourly migration was done.
             if full and self.hourly_statistics:
                 data = {**self._entry.data, CONF_STATISTICS_VERSION: STATISTICS_VERSION}
@@ -502,6 +651,106 @@ class EonNextConsumptionCoordinator(DataUpdateCoordinator[dict[str, datetime | N
             else CONF_INTERVAL_RECOVERY_PROGRESS
         )
 
+        fetch_from, bases = await self._async_import_start(
+            fuel,
+            full,
+            now,
+            consumption_id=consumption_id,
+            cost_id=cost_id,
+            repair_history=repair_history,
+            recovery_progress_key=recovery_progress_key,
+        )
+
+        sums = {
+            consumption_id: bases.get(consumption_id, 0.0),
+            cost_id: bases.get(cost_id, 0.0),
+        }
+        latest: datetime | None = None
+        total = uncosted = 0
+        days: dict[date, DayTotal] = {}
+        async for window_end, readings in self._async_iter_readings(
+            fuel, fetch_from, now
+        ):
+            total += len(readings)
+            uncosted += sum(r.cost is None for r in readings)
+            _tally_days(days, readings)
+            if self.intervals is not None:
+                await self.intervals.async_upsert(fuel, readings, window_end)
+            if readings:
+                if self.hourly_statistics:
+                    self._write_statistics(
+                        fuel, readings, sums, consumption_id, cost_id
+                    )
+                    if repair_history:
+                        # These writes are queued. Persist them before the
+                        # repair cursor can advance or a resumed import can
+                        # read its cumulative base from recorder.
+                        await get_instance(self.hass).async_block_till_done()
+                batch_end = max(r.end for r in readings)
+                latest = batch_end if latest is None else max(latest, batch_end)
+            if repair_history:
+                self.hass.config_entries.async_update_entry(
+                    self._entry,
+                    data={
+                        **self._entry.data,
+                        recovery_progress_key: _floor_hour(window_end).isoformat(),
+                    },
+                )
+            if full and self.hourly_statistics:
+                # Floor to the hour so a resumed run re-fetches any partial hour
+                self._save_backfill_progress(fuel, _floor_hour(window_end))
+
+        if self.intervals is not None:
+            await self.intervals.async_complete(fuel, now)
+        if repair_history:
+            data = {
+                **self._entry.data,
+                CONF_INTERVAL_RECOVERY_VERSION: INTERVAL_RECOVERY_VERSION,
+            }
+            data.pop(recovery_progress_key, None)
+            if self.hourly_statistics:
+                data[CONF_INTERVAL_HOURLY_RECOVERY_VERSION] = INTERVAL_RECOVERY_VERSION
+                data.pop(CONF_INTERVAL_RECOVERY_PROGRESS, None)
+            self.hass.config_entries.async_update_entry(self._entry, data=data)
+        if uncosted:
+            _LOGGER.warning(
+                "E.ON Next returned %d of %d %s half-hours without a cost; "
+                "they are imported with no cost",
+                uncosted,
+                total,
+                fuel,
+            )
+        # Each import re-reads the last few days, so the latest whole day is
+        # always among these readings. If nothing came back, keep the last one
+        if previous_day := _latest_complete_day(days):
+            self.previous_day[fuel] = previous_day
+        if fuel == "electricity" and self.intervals is not None:
+            status = await self.intervals.async_status(fuel)
+            return (
+                dt_util.parse_datetime(status["readings_through"])
+                if status.get("readings_through")
+                else None
+            )
+        if latest is None:
+            return self.data.get(fuel) if self.data else None
+        return latest
+
+    async def _async_import_start(
+        self,
+        fuel: str,
+        full: bool,
+        now: datetime,
+        *,
+        consumption_id: str,
+        cost_id: str,
+        repair_history: bool,
+        recovery_progress_key: str,
+    ) -> tuple[datetime, dict[str, float]]:
+        """Choose the earliest required recorder/store/repair cursor and its base.
+
+        Kept separate from batch persistence so each mode's cursor rules can
+        be reviewed without obscuring the commit-before-checkpoint ordering.
+        """
         resume_from = None  # pragma: no mutate: None and "" are both falsy
         if full:
             saved = (self._entry.data.get(CONF_BACKFILL_PROGRESS) or {}).get(fuel)
@@ -593,79 +842,7 @@ class EonNextConsumptionCoordinator(DataUpdateCoordinator[dict[str, datetime | N
                     else {}
                 )
 
-        sums = {
-            consumption_id: bases.get(consumption_id, 0.0),
-            cost_id: bases.get(cost_id, 0.0),
-        }
-        latest: datetime | None = None
-        total = uncosted = 0
-        days: dict[date, DayTotal] = {}
-        async for window_end, readings in self._async_iter_readings(
-            fuel, fetch_from, now
-        ):
-            total += len(readings)
-            uncosted += sum(r.cost is None for r in readings)
-            _tally_days(days, readings)
-            if self.intervals is not None:
-                await self.intervals.async_upsert(fuel, readings, window_end)
-            if readings:
-                if self.hourly_statistics:
-                    self._write_statistics(
-                        fuel, readings, sums, consumption_id, cost_id
-                    )
-                    if repair_history:
-                        # These writes are queued. Persist them before the
-                        # repair cursor can advance or a resumed import can
-                        # read its cumulative base from recorder.
-                        await get_instance(self.hass).async_block_till_done()
-                batch_end = max(r.end for r in readings)
-                latest = batch_end if latest is None else max(latest, batch_end)
-            if repair_history:
-                self.hass.config_entries.async_update_entry(
-                    self._entry,
-                    data={
-                        **self._entry.data,
-                        recovery_progress_key: _floor_hour(window_end).isoformat(),
-                    },
-                )
-            if full and self.hourly_statistics:
-                # Floor to the hour so a resumed run re-fetches any partial hour
-                self._save_backfill_progress(fuel, _floor_hour(window_end))
-
-        if self.intervals is not None:
-            await self.intervals.async_complete(fuel, now)
-        if repair_history:
-            data = {
-                **self._entry.data,
-                CONF_INTERVAL_RECOVERY_VERSION: INTERVAL_RECOVERY_VERSION,
-            }
-            data.pop(recovery_progress_key, None)
-            if self.hourly_statistics:
-                data[CONF_INTERVAL_HOURLY_RECOVERY_VERSION] = INTERVAL_RECOVERY_VERSION
-                data.pop(CONF_INTERVAL_RECOVERY_PROGRESS, None)
-            self.hass.config_entries.async_update_entry(self._entry, data=data)
-        if uncosted:
-            _LOGGER.warning(
-                "E.ON Next returned %d of %d %s half-hours without a cost; "
-                "they are imported with no cost",
-                uncosted,
-                total,
-                fuel,
-            )
-        # Each import re-reads the last few days, so the latest whole day is
-        # always among these readings. If nothing came back, keep the last one
-        if previous_day := _latest_complete_day(days):
-            self.previous_day[fuel] = previous_day
-        if fuel == "electricity" and self.intervals is not None:
-            status = await self.intervals.async_status(fuel)
-            return (
-                dt_util.parse_datetime(status["readings_through"])
-                if status.get("readings_through")
-                else None
-            )
-        if latest is None:
-            return self.data.get(fuel) if self.data else None
-        return latest
+        return fetch_from, bases
 
     async def async_reconcile_day(self, day: date) -> None:
         """Re-read one selected local day, without writing hourly statistics."""
@@ -889,9 +1066,7 @@ class EonNextConsumptionCoordinator(DataUpdateCoordinator[dict[str, datetime | N
             except UpdateFailed as err:
                 if not _is_gateway_timeout(err) or window / 2 < smallest:
                     raise
-                window = timedelta(
-                    hours=int(window.total_seconds() // 3600) // 2
-                )  # pragma: no mutate: int(x / 3600) == int(x // 3600) for x > 0
+                window = timedelta(hours=_whole_hours(window) // 2)
                 _LOGGER.info(
                     "E.ON Next timed out looking for the first %s reading; "
                     "searching %s at a time instead",
@@ -925,9 +1100,7 @@ class EonNextConsumptionCoordinator(DataUpdateCoordinator[dict[str, datetime | N
         except UpdateFailed as err:
             if not _is_gateway_timeout(err):
                 raise
-            half_hours = (
-                int((end - start).total_seconds() // 3600) // 2
-            )  # pragma: no mutate: int(x / 3600) == int(x // 3600) for x > 0
+            half_hours = _whole_hours(end - start) // 2
             if half_hours < MEASUREMENTS_MIN_SPLIT_HOURS:
                 raise
             middle = start + timedelta(hours=half_hours)

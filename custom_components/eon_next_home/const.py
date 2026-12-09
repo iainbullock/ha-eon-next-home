@@ -62,6 +62,10 @@ MIN_SCAN_INTERVAL = 2  # hard floor — below this risks rate-limiting
 CONF_ADAPTIVE_POLLING = "adaptive_polling"
 ADAPTIVE_BUSY_MINUTES = 15  # how long the faster polling lasts after a change
 
+# Smart Charge No Plan: how long a plugged-in car below its target may go
+# without a plan before it counts (E.ON usually plans within a few minutes)
+NO_PLAN_GRACE_MINUTES = 15
+
 # ── GraphQL ────────────────────────────────────────────────────────────────────
 # E.ON Next moved customer sign-in to Auth0 in Oct 2026 and removed email/password
 # from obtainKrakenToken, so we authenticate with the account's live API key.
@@ -94,7 +98,11 @@ _EV_DEVICE_FIELDS = """
     id
     name
     deviceType
-    status { current currentState isSuspended }
+    status {
+      current currentState isSuspended
+      ... on SmartFlexVehicleStatus { stateOfCharge { value timestamp } stateOfChargeLimit { upperSocLimit } }
+      ... on SmartFlexChargePointStatus { stateOfCharge { value timestamp } stateOfChargeLimit { upperSocLimit } }
+    }
     preferences { schedules { dayOfWeek time max } }
     alerts { message publishedAt }
     reAuthenticationState { isEligible }
@@ -168,6 +176,9 @@ WEEKEND = ("SATURDAY", "SUNDAY")
 # ── Energy (meter readings and tariffs) ────────────────────────────────────────
 # Tariffs change rarely; unitRates on a half-hourly tariff covers today and tomorrow.
 TARIFF_SCAN_INTERVAL = 60  # minutes
+# Raise a repair this long before a fixed-term tariff ends, unless E.ON already
+# holds a follow-on agreement for that fuel
+TARIFF_ENDING_WARNING_DAYS = 42
 # Meter readings arrive as a daily batch 1-2 days late, so once a day is enough
 # (each HA start also runs an import).
 CONSUMPTION_SCAN_INTERVAL = 24 * 60  # minutes
@@ -231,6 +242,15 @@ query GetTariffs($accountNumber: String!) {{
       validFrom
       validTo
       tariff {{ {_TARIFF_FIELDS} unitRate }}
+    }}
+    allElectricityAgreements: electricityAgreements {{
+      validFrom
+      isRevoked
+      tariff {{ ... on TariffType {{ isExport }} }}
+    }}
+    allGasAgreements: gasAgreements {{
+      validFrom
+      isRevoked
     }}
   }}
 }}
@@ -318,12 +338,20 @@ DEFAULT_READY_BY = "07:00"
 # "home_assistant" (a write from this integration, once E.ON confirms it) or
 # "outside_home_assistant" (the E.ON Next app, or E.ON itself)
 EVENT_PREFERENCES_CHANGED = f"{DOMAIN}_preferences_changed"
+# Fired when a poll finds E.ON's planned charging slots have changed
+EVENT_PLAN_CHANGED = f"{DOMAIN}_plan_changed"
 
 SERVICE_SET_CHARGE_PREFERENCES = "set_charge_preferences"
 SERVICE_REPLAN = "replan"
 ATTR_CONFIG_ENTRY_ID = "config_entry_id"
 ATTR_TARGET_CHARGE = "target_charge"
 ATTR_READY_BY = "ready_by"
+ATTR_WAIT_FOR_PLAN = "wait_for_plan"
+
+# wait_for_plan: E.ON usually re-plans within a few minutes of a change
+PLAN_WAIT_MINUTES = 10
+PLAN_CHECK_SECONDS = 30
+PLAN_CHECKS = PLAN_WAIT_MINUTES * 60 // PLAN_CHECK_SECONDS
 
 # SmartFlexDeviceState values in which Kraken can smart-charge the car right now
 # (at home, plugged in and controllable). Any other state means E.ON can't plan:
@@ -337,3 +365,4 @@ SMART_CONTROL_READY_STATES = frozenset(
 VEHICLE_LINK_BROKEN_STATES = frozenset({"AUTHENTICATION_FAILED", "LOST_CONNECTION"})
 
 ISSUE_VEHICLE_LINK = "vehicle_link_problem"
+ISSUE_TARIFF_ENDING = "tariff_ending"

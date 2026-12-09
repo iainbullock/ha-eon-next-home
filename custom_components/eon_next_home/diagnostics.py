@@ -33,6 +33,9 @@ TO_REDACT = {
     "krakenflexDeviceId",
     "name",
     "title",
+    # The meter point numbers (MPAN/MPRN) and meter serials identify the supply
+    "mpxn",
+    "serial_number",
 }
 
 
@@ -79,6 +82,25 @@ async def async_get_config_entry_diagnostics(
         "charging_history": _coordinator(data.history, secrets)
         if data.history
         else None,
+        # The balance and payments are the person's own finances: only whether
+        # they're being read, never the figures
+        "account": {**_coordinator(data.account, secrets), "data": REDACTED}
+        if data.account
+        else None,
+        "meter_info": _meter_info(data.meter_info, secrets)
+        if data.meter_info
+        else None,
+    }
+
+
+def _meter_info(
+    coordinator: DataUpdateCoordinator[Any], secrets: list[str]
+) -> dict[str, Any]:
+    """The meter details coordinator, with its MeterInfo as plain data."""
+    info = coordinator.data
+    return {
+        **_coordinator(coordinator, secrets),
+        "data": async_redact_data(asdict(info), TO_REDACT) if info else None,
     }
 
 

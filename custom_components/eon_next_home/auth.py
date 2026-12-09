@@ -70,10 +70,11 @@ def set_cookie_names(headers: Any) -> list[str]:
     Names only: cookie values can identify a session, so they are never logged.
     """
     return [
-        cookie.split("=", 1)[0].strip()
+        cookie.split("=", 1)[0].strip()  # pragma: no mutate: [0] ignores maxsplit
         for cookie in headers.getall(
-            "Set-Cookie", []
-        )  # pragma: no mutate: lookup is case-insensitive and [0] ignores maxsplit
+            "Set-Cookie",  # pragma: no mutate: lookup is case-insensitive
+            [],
+        )
     ]
 
 
@@ -82,7 +83,11 @@ def is_edge_block(status: int, headers: Any) -> bool:
 
     Kraken answers errors with JSON; a CloudFront/WAF block is an HTML page.
     """
-    return status == 403 and "json" not in headers.get("Content-Type", "").lower()
+    content_type = headers.get(
+        "Content-Type",
+        "",  # pragma: no mutate: "" and "XXXX" both lack "json"
+    )
+    return status == 403 and "json" not in content_type.lower()
 
 
 @asynccontextmanager

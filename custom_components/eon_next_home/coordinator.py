@@ -42,10 +42,13 @@ from .const import (
     DEVICE_NAME,
     DISPATCH_TYPE_SOURCES,
     DOMAIN,
+    EVENT_PLAN_CHANGED,
     EVENT_PREFERENCES_CHANGED,
     ISSUE_VEHICLE_LINK,
     MIN_SCAN_INTERVAL,
     MUTATION_SET_DEVICE_PREFS,
+    PLAN_CHECK_SECONDS,
+    PLAN_CHECKS,
     QUERY_DEVICE_PREFERENCES,
     QUERY_DISPATCHES,
     QUERY_EV_DATA,
@@ -117,8 +120,9 @@ def _is_token_expiry(error: dict[str, Any], *, strict: bool) -> bool:
     the token, so an unrelated "...expired" error can't apply a change twice.
     """
     message = (
-        error.get("message") or ""
-    ).lower()  # pragma: no mutate: any non-empty default lacks "expired"
+        error.get("message")
+        or ""  # pragma: no mutate: a non-empty default lacks "expired"
+    ).lower()
     if "expired" not in message:
         return False
     if not strict:
@@ -203,6 +207,11 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
         self._scan_interval = timedelta(minutes=scan_minutes)
         self._last_seen: tuple[Any, ...] | None = None
         self._busy_until: datetime | None = None
+        # plan_changed: the plan last announced (or first seen) for this car, and
+        # whether a poll has just found it emptied (announced only if the next
+        # poll agrees, as E.ON clears the old slots before adding new ones)
+        self._announced_plan: list[dict[str, Any]] | None = None
+        self._plan_emptied = False
 
     # ── Session and CDN-block pause ────────────────────────────────────────────
 
@@ -337,6 +346,8 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
             ready_by = ready_by[:5]
 
             await self.async_set_preferences(ready_by, target_soc)
+            # E.ON re-plans after a change: look again soon
+            self._start_busy()
             return await self._async_confirm_preferences(
                 ready_by, target_soc, ev.get("id"), previous, announce
             )
@@ -379,6 +390,150 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
                 ) from err
         await self.async_request_refresh()
         return result
+
+    async def async_planned_dispatches(
+        self, device_id: str | None
+    ) -> list[dict[str, Any]]:
+        """E.ON's planned slots for this car as it holds them now (empty with no car)."""
+        if not device_id:
+            return []
+        data = await self.async_graphql_query(QUERY_DISPATCHES, {"deviceId": device_id})
+        return data.get("flexPlannedDispatches") or []
+
+    def polled_plan(self, device_id: str | None) -> list[dict[str, Any]] | None:
+        """E.ON's planned slots for this car as of the last poll; None if unknown.
+
+        None when the last poll was for another car, or there hasn't been one.
+        """
+        data = self.data or {}
+        if not device_id or _ev_device(data).get("id") != device_id:
+            return None
+        return data.get("flexPlannedDispatches") or []
+
+    async def async_wait_for_new_plan(
+        self,
+        before: list[dict[str, Any]] | None,
+        device_id: str | None,
+        *,
+        compared: bool = True,
+    ) -> dict[str, Any]:
+        """Wait until E.ON's plan for `device_id` differs from `before`.
+
+        Checked every PLAN_CHECK_SECONDS for up to PLAN_WAIT_MINUTES; a new plan
+        counts once two checks in a row agree on it. Slots that have finished
+        are left out of every comparison, as E.ON drops them from its plan as
+        they end. Returns the plan (see describe_plan) with changed: True, or
+        the plan as it stands with changed: False if E.ON didn't change it in
+        time - it may have kept the same slots.
+
+        With compared False, `before` is only the last poll's plan (the plan
+        couldn't be read just before the change): it still decides when to
+        stop waiting, but it may be out of date, so changed is None. With no
+        `before` at all, the plan is the first one two checks agree on.
+
+        A check that fails is skipped; if every one fails, that's an error. So
+        is E.ON switching to another car while waiting: its plan can't be
+        compared with this one's.
+        """
+        plan: list[dict[str, Any]] | None = None
+        settling: list[dict[str, Any]] | None = None
+        failed: UpdateFailed | None = (
+            None  # pragma: no mutate: always set before it is read
+        )
+        for _ in range(PLAN_CHECKS):
+            await asyncio.sleep(PLAN_CHECK_SECONDS)
+            # The preferences are already set: one failed look shouldn't lose that
+            looked: list[dict[str, Any]] | None = None
+            try:
+                looked = await self.async_planned_dispatches(device_id)
+            except UpdateFailed as err:
+                _LOGGER.debug("Couldn't check E.ON Next's plan, trying again: %s", err)
+                failed = err
+            # Polls carry on meanwhile and follow E.ON to the car it's linked to
+            if self.device_id != device_id:
+                raise HomeAssistantError(
+                    "The charging preferences were set, but E.ON Next switched "
+                    "to another car while waiting for its plan"
+                )
+            if looked is None:
+                continue
+            plan = looked
+            now = dt_util.utcnow()
+            key = _live_key(plan, now)
+            # Changed, and the same on the next look: E.ON has finished re-planning
+            # rather than been caught part-way (between clearing and adding slots)
+            if settling is not None and key == _live_key(settling, now):
+                break
+            new = before is None or key != _live_key(before, now)
+            settling = plan if new else None
+        if plan is None:
+            raise HomeAssistantError(
+                f"The charging preferences were set, but E.ON Next's plan couldn't be read: {failed}"
+            )
+        now = dt_util.utcnow()
+        changed = (
+            _live_key(plan, now) != _live_key(before, now)
+            if compared and before is not None
+            else None
+        )
+        return {"changed": changed, **describe_plan(plan)}
+
+    def _start_busy(self) -> None:
+        """Adaptive polling: poll every MIN_SCAN_INTERVAL minutes for a while now.
+
+        Called after a preference write, as E.ON re-plans after a change. The
+        caller's refresh picks the new interval up.
+        """
+        if self._adaptive:
+            self._busy_until = dt_util.utcnow() + timedelta(
+                minutes=ADAPTIVE_BUSY_MINUTES
+            )
+            self.update_interval = min(
+                self._scan_interval, timedelta(minutes=MIN_SCAN_INTERVAL)
+            )
+
+    def _note_plan_change(
+        self, old: dict[str, Any] | None, new: dict[str, Any]
+    ) -> None:
+        """Fire plan_changed when E.ON's planned slots for the same car have changed.
+
+        Nothing on the first poll (nothing to compare with) or when the car
+        changes. Slots are compared by start, end and type, not kWh, which E.ON
+        recalculates as the car's charge updates, and slots that have finished
+        are left out: E.ON drops them from its plan as they end. A plan that
+        is suddenly empty is only announced if the next poll finds it empty
+        too, as E.ON clears the old slots before adding the new ones.
+        """
+        old_ev, new_ev = _ev_device(old), _ev_device(new)
+        after = new.get("flexPlannedDispatches") or []
+        before = self._announced_plan
+        if before is None or not old or old_ev.get("id") != new_ev.get("id"):
+            self._announced_plan, self._plan_emptied = after, False
+            return
+        now = dt_util.utcnow()
+        live = _live(after, now)
+        if _live_key(before, now) == _plan_key(live):
+            # Same slots (perhaps new kWh): keep the latest for previous_*
+            self._announced_plan, self._plan_emptied = after, False
+            return
+        if not live and not self._plan_emptied:
+            self._plan_emptied = True
+            return
+        self._announced_plan, self._plan_emptied = after, False
+        was, now_plan = describe_plan(before), describe_plan(after)
+        self.hass.bus.async_fire(
+            EVENT_PLAN_CHANGED,
+            {
+                "config_entry_id": self._entry.entry_id,
+                "device_id": new_ev.get("id"),
+                "vehicle": new_ev.get("name"),
+                **now_plan,
+                "previous_start": was["start"],
+                "previous_end": was["end"],
+                "previous_energy_kwh": was["energy_kwh"],
+                "previous_slots": was["slots"],
+            },
+        )
 
     async def _async_read_preferences(self) -> dict[str, Any]:
         """The account's devices with their preferences, as E.ON holds them now."""
@@ -603,6 +758,7 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
             data = self._keep_shown_preferences(data)
         else:
             self._note_outside_change(self.data, data)
+        self._note_plan_change(self.data, data)
         if self._adaptive:
             self._adapt_interval(data)
         return _with_legacy_keys(data)
@@ -794,7 +950,12 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
 
         try:
             await self._ensure_valid_token()
-            data = await self._graphql_query(query, variables, mutation, retried=False)
+            data = await self._graphql_query(
+                query,
+                variables,
+                mutation,
+                retried=False,  # pragma: no mutate: None is falsy like False
+            )
         except ConfigEntryAuthFailed:
             raise
         except aiohttp.ClientConnectionError as err:
@@ -877,6 +1038,14 @@ def _ev_device(data: dict[str, Any] | None) -> dict[str, Any]:
     )
 
 
+def _reading(value: Any) -> float | None:
+    """A Kraken DecimalReading's value ("65.00") as a number."""
+    try:
+        return float((value or {}).get("value"))
+    except (TypeError, ValueError):
+        return None
+
+
 def _schedules_of(ev: dict[str, Any]) -> list[dict[str, Any]]:
     """A device's charging schedules, or []."""
     return ((ev or {}).get("preferences") or {}).get("schedules") or []
@@ -935,6 +1104,76 @@ def _soc(value: Any) -> int | None:
         return None
 
 
+def _plan_key(dispatches: list[dict[str, Any]]) -> tuple[tuple[Any, Any, Any], ...]:
+    """What makes a plan different: each slot's start, end and type."""
+    return tuple((d.get("start"), d.get("end"), d.get("type")) for d in dispatches)
+
+
+def _live(dispatches: list[dict[str, Any]], now: datetime) -> list[dict[str, Any]]:
+    """The slots that haven't finished by `now`.
+
+    E.ON drops a slot from its plan once it ends, which isn't a new plan. A
+    slot whose end can't be read is kept: there's no telling it has finished.
+    """
+    live = []
+    for dispatch in dispatches:
+        end = dt_util.parse_datetime(
+            dispatch.get("end")
+            or ""  # pragma: no mutate: parse_datetime("") and ("XXXX") are both None
+        )
+        if end is None or end.tzinfo is None or end > now:
+            live.append(dispatch)
+    return live
+
+
+def _live_key(
+    dispatches: list[dict[str, Any]], now: datetime
+) -> tuple[tuple[Any, Any, Any], ...]:
+    """The plan's key (see _plan_key) leaving out slots finished by `now`."""
+    return _plan_key(_live(dispatches, now))
+
+
+def describe_plan(dispatches: list[dict[str, Any]]) -> dict[str, Any]:
+    """A plan as an action response or event: its first start, last end and kWh.
+
+    energy_kwh is the total E.ON expects to add, as a positive number (E.ON
+    reports it negative); None if any slot doesn't say. Times are as E.ON
+    sends them (ISO 8601). Start and end are None with nothing planned.
+    """
+    slots = [
+        {
+            "start": d.get("start"),
+            "end": d.get("end"),
+            "energy_kwh": _kwh(d.get("energyAddedKwh")),
+            "source": _dispatch_source(d.get("type")),
+        }
+        for d in dispatches
+    ]
+    energy = [s["energy_kwh"] for s in slots]
+    return {
+        "start": slots[0]["start"] if slots else None,
+        "end": slots[-1]["end"] if slots else None,
+        # Each slot is already rounded to 2 places; this only drops float noise
+        "energy_kwh": None
+        if None in energy
+        else round(sum(energy), 2),  # pragma: no mutate
+        "slots": slots,
+    }
+
+
+def _dispatch_source(kind: str | None) -> str | None:
+    """A slot's type as the old plannedDispatches named it ("smart-charge")."""
+    return DISPATCH_TYPE_SOURCES.get(kind, (kind or "").lower() or None)
+
+
+def _kwh(value: Any) -> float | None:
+    """A slot's energy as positive kWh, or None if missing or not numeric."""
+    try:
+        return round(abs(float(value)), 2)
+    except (TypeError, ValueError):
+        return None
+
+
 def _with_legacy_keys(data: dict[str, Any]) -> dict[str, Any]:
     """Add the shapes the deprecated queries returned, built from the new ones.
 
@@ -977,9 +1216,7 @@ def _with_legacy_keys(data: dict[str, Any]) -> dict[str, Any]:
             "end": d.get("end"),
             "delta": d.get("energyAddedKwh"),
             "meta": {
-                "source": DISPATCH_TYPE_SOURCES.get(
-                    d.get("type"), (d.get("type") or "").lower() or None
-                ),
+                "source": _dispatch_source(d.get("type")),
                 "location": None,
             },
         }

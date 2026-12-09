@@ -2,14 +2,14 @@
 
 Repository: https://github.com/iainbullock/ha-eon-next-home .
 Marketplace name: **E.ON Next Home (iainbullock fork)**.
-Testing version: **1.6.0.post2**, a GitHub pre-release based on upstream v1.6.0.
-Integration domain: `eon_next_home`, unchanged. Entity naming and unique-ID
-algorithms are unchanged. Original integration credit remains with Callum
+Testing version: **1.7.0.post1**, a GitHub pre-release based on upstream v1.7.0.
+Integration domain: `eon_next_home`, unchanged. Existing entity unique IDs are
+preserved, but upstream v1.7.0 changes some friendly names and meter devices. Original integration credit remains with Callum
 Everatt and contributors.
 
 ## Updating an existing installation of this fork
 
-This is the path for an installation already on **1.6.0.post1** from
+This is the path for an installation already on **1.6.0.post1** or **1.6.0.post2** from
 **iainbullock/ha-eon-next-home**. It is a package update, not a migration between
 repositories. **Do not remove the E.ON account setup, uninstall the fork, or
 delete recorder/interval data.** Retaining the setup preserves its registry IDs,
@@ -20,27 +20,37 @@ options and automation references.
    store under `.storage/eon_next_home_intervals_<entry_id>.sqlite3`. Keep it
    outside Git/chat. Retain any original private statistics export for comparison.
 2. In Marketplace, open this fork and keep its **Pre-release** switch on. Use the
-   update offered for **1.6.0.post2**, or **Install another version** to select
+   update offered for **1.7.0.post1**, or **Install another version** to select
    that exact newer testing release if necessary. Check the repository owner;
    do not select the original upstream repository or a default-branch commit.
 3. Install the update in place. Restart Home Assistant when Marketplace asks.
    Do not re-add the E.ON account unless its setup is actually absent.
-4. Verify installed version **1.6.0.post2**, the existing account loaded, entity
+4. Verify installed version **1.7.0.post1**, the existing account loaded, entity
    IDs unchanged, and tariff/EV states and automation references valid. The
    package update retains your selected storage mode; an existing **Both**
    selection is not reset to Hourly only.
-5. Leave **Both** selected for the first comparison trial. This version starts
-   a one-time, resumable historical repair using bounded supplier requests. It
-   revisits old gaps and corrects hourly values and cumulative sums without
-   deleting history. Readings/stale sensors may be temporarily unknown after
-   reload while the import completes; wait and inspect progress before judging
-   the final states. Do not repeatedly reinstall or restart during backfill.
-6. Verify 25 October 2026 has **50** intervals, including both local 01:00 folds
+5. **Keep your existing storage mode.** If you selected Half-hour only for a
+   new-reading isolation trial, leave it selected during this update; do not
+   switch to Both simply to upgrade. Existing completed DST repair checkpoints
+   and interval data are retained, without forcing another repair. An older
+   1.6.0.post1 installation that has not received the DST fix still runs its
+   one-time resumable repair when an interval mode is enabled. Wait for any
+   import/repair to finish before judging temporary unknown readings sensors.
+   Do not repeatedly reinstall/restart during a backfill.
+6. Review upstream's meter-device migration: existing meter entity IDs/history
+   should remain, but entities now belong to Electricity Meter/Gas Meter devices
+   and some friendly names change. Repoint device-targeted references to the new
+   meter device where needed. Accounts without E.ON gas do not need gas entities.
+   Balance/projected-balance/direct-debit sensors are enabled by default; disable
+   any you do not want recorded. No Plan is a problem sensor, not an automatic
+   notification, charging preference change or replan.
+7. Verify 25 October 2026 has **50** intervals, including both local 01:00 folds
    with different UTC offsets; 29 March has **46**. Compare the stored data
    against current hourly statistics with the same UTC boundaries. Genuine
    gaps/pending costs must remain explicit, and another import must not duplicate
    data. Keep standing charge out of the supplier usage-cost comparison.
-7. After that comparison passes, test **Half-hour only**: verify new intervals
+8. Once the initial Both comparison passes, test **Half-hour only** (or continue
+   that trial if it is already selected): verify new intervals
    and useful sensors keep updating while hourly statistics stop advancing.
    Switch to Both again and verify catch-up without duplicate data. Changing
    modes reloads the entry; it does not require uninstalling or deleting history.
@@ -55,7 +65,7 @@ Go to **Settings > Marketplace > Add from link** and add the repository URL
 above. Connect GitHub if requested. On this repository's Marketplace device page
 under **Settings > Devices & services > Marketplace**, enable its disabled
 Pre-release entity if needed, then turn the switch on. Select exactly
-**1.6.0.post2** and install. Restart when requested.
+**1.7.0.post1** and install. Restart when requested.
 
 Add **E.ON Next Home** under **Settings > Devices & services > Add integration**
 and enter your E.ON API key in the supported setup form. Do not put the key in
@@ -114,9 +124,9 @@ Marketplace ownership consistent. Do not assume selecting an older package
 version is a complete rollback. Verify version, entities, automation state and
 settings after restoration; do not delete either database as troubleshooting.
 
-Release source is the dedicated `release/1.6.0.post2` branch. Fork master may
+Release source is the dedicated `release/1.7.0.post1` branch. Fork master may
 contain other upstream work not covered by this release. Select the release
-explicitly. The previous 1.6.0.post1 tag remains unchanged.
+explicitly. The previous 1.6.0.post1 and 1.6.0.post2 tags remain unchanged.
 
 Official references: [Marketplace installation, updates, pre-releases and
 uninstalling](https://www.home-assistant.io/integrations/marketplace/) and

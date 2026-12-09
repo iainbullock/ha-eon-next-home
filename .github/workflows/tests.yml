@@ -10,10 +10,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.14"
           cache: pip
           cache-dependency-path: requirements_test.txt
       - run: pip install -r requirements_test.txt
-      - run: pytest --cov=custom_components.eon_next_home --cov-report=term-missing
+      - run: pytest --cov=custom_components.eon_next_home --cov-branch --cov-report=term-missing
+
+      - name: CRAP score
+        run: |
+          pip install crap4py==0.1.1
+          coverage lcov -o coverage.lcov
+          # crap4py matches files by repo-relative path; coverage.py writes absolute ones.
+          sed -i 's#^SF:.*/custom_components#SF:custom_components#' coverage.lcov
+          crap4py --lcov coverage.lcov --max-crap 30 custom_components/eon_next_home
