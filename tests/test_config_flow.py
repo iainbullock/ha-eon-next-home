@@ -16,6 +16,7 @@ from custom_components.eon_next_home.const import (
     CONF_ACCOUNT_NUMBER,
     CONF_ADAPTIVE_POLLING,
     CONF_BACKFILL_PROGRESS,
+    CONF_CONSUMPTION_STORAGE,
     CONF_DEVICE_ID,
     CONF_NAME_DEVICE_AFTER_VEHICLE,
     CONF_SCAN_INTERVAL,
@@ -24,6 +25,7 @@ from custom_components.eon_next_home.const import (
     CONF_TOKEN_EXPIRY,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
+    STORAGE_HOURLY,
 )
 
 FLOW = "custom_components.eon_next_home.config_flow"
@@ -365,13 +367,23 @@ async def test_options_show_the_current_values_and_save_changes(hass) -> None:
     assert defaults == {
         CONF_SCAN_INTERVAL: DEFAULT_SCAN_INTERVAL,
         CONF_ADAPTIVE_POLLING: False,
+        CONF_CONSUMPTION_STORAGE: STORAGE_HOURLY,
     }
 
     result = await hass.config_entries.options.async_configure(
-        result["flow_id"], {CONF_SCAN_INTERVAL: 30, CONF_ADAPTIVE_POLLING: True}
+        result["flow_id"],
+        {
+            CONF_SCAN_INTERVAL: 30,
+            CONF_ADAPTIVE_POLLING: True,
+            CONF_CONSUMPTION_STORAGE: STORAGE_HOURLY,
+        },
     )
     assert result["type"] is FlowResultType.CREATE_ENTRY
-    assert entry.options == {CONF_SCAN_INTERVAL: 30, CONF_ADAPTIVE_POLLING: True}
+    assert entry.options == {
+        CONF_SCAN_INTERVAL: 30,
+        CONF_ADAPTIVE_POLLING: True,
+        CONF_CONSUMPTION_STORAGE: STORAGE_HOURLY,
+    }
 
 
 async def test_options_reject_an_interval_below_the_minimum(hass) -> None:
