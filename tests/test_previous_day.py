@@ -16,7 +16,6 @@ from pytest_homeassistant_custom_component.components.recorder.common import (
 )
 from test_energy import FakeKraken, _half_hours, _no_sleep, _setup
 
-from custom_components.eon_next_home.const import DOMAIN
 from custom_components.eon_next_home.energy import (
     DayTotal,
     Reading,
@@ -25,10 +24,10 @@ from custom_components.eon_next_home.energy import (
 )
 
 LONDON = "Europe/London"
-ELEC_KWH = "sensor.e_on_next_energy_electricity_previous_day_consumption"
-ELEC_COST = "sensor.e_on_next_energy_electricity_previous_day_cost"
-GAS_KWH = "sensor.e_on_next_energy_gas_previous_day_consumption"
-GAS_COST = "sensor.e_on_next_energy_gas_previous_day_cost"
+ELEC_KWH = "sensor.e_on_next_electricity_meter_previous_day_consumption"
+ELEC_COST = "sensor.e_on_next_electricity_meter_previous_day_cost"
+GAS_KWH = "sensor.e_on_next_gas_meter_previous_day_consumption"
+GAS_COST = "sensor.e_on_next_gas_meter_previous_day_cost"
 
 
 def _readings(
@@ -88,6 +87,32 @@ async def test_a_day_is_complete_only_once_every_half_hour_is_in(
     _tally_days(days, _readings(start + timedelta(minutes=30 * (half_hours - 1)), 1))
     assert days[day].is_complete_for("")
     assert set(days) == {day}
+
+
+async def test_overlapping_readings_cant_stand_in_for_a_missing_half_hour(
+    hass: HomeAssistant, london
+) -> None:
+    # 47 half-hours (the last missing) plus one overlapping two of them: the
+    # time adds up to a whole day, but 23:30 to midnight is still missing
+    day = date(2026, 7, 1)
+    start = DayTotal(day).start
+    days: dict[date, DayTotal] = {}
+    _tally_days(days, _readings(start, 47))
+    _tally_days(days, _readings(start + timedelta(minutes=15), 1))
+    assert not days[day].is_complete_for("")
+    _tally_days(days, _readings(start + timedelta(minutes=30 * 47), 1))
+    assert days[day].is_complete_for("")
+
+
+async def test_a_day_with_a_gap_in_the_middle_is_not_complete(
+    hass: HomeAssistant, london
+) -> None:
+    day = date(2026, 7, 1)
+    start = DayTotal(day).start
+    days: dict[date, DayTotal] = {}
+    _tally_days(days, _readings(start, 10))
+    _tally_days(days, _readings(start + timedelta(minutes=30 * 11), 37))
+    assert not days[day].is_complete_for("")
 
 
 async def test_readings_count_towards_the_local_day_they_start_in(
@@ -195,7 +220,7 @@ async def test_latest_complete_day_skips_a_partial_day(
 
 
 async def _refresh(hass: HomeAssistant, entry, fake: FakeKraken) -> None:
-    data = hass.data[DOMAIN][entry.entry_id]
+    data = entry.runtime_data
     with patch(
         "custom_components.eon_next_home.coordinator.EonNextEVCoordinator.async_graphql_query",
         new=lambda self, q, v=None: fake.query(self, q, v),

@@ -61,6 +61,7 @@ def _sensor(tariff, slots=(), ev_data=..., ev_ok=True, tariff_ok=True):
         data={"electricity": tariff},
         account_number="A-1",
         device_info=TARIFF_DEVICE,
+        meter_device_info=lambda fuel: TARIFF_DEVICE,
         last_update_success=tariff_ok,
         async_add_listener=lambda *a, **k: lambda: None,
     )
@@ -275,10 +276,12 @@ def _setup_data(tariff, has_ev):
             data={"electricity": tariff} if tariff else {},
             account_number="A-1",
             device_info=TARIFF_DEVICE,
+            meter_device_info=lambda fuel: TARIFF_DEVICE,
             last_update_success=True,
             async_add_listener=lambda *a, **k: lambda: None,
         ),
         consumption=SimpleNamespace(fuels=[]),
+        meter_info=None,
         account=None,
         history=None,
     )
@@ -297,11 +300,12 @@ def _setup_data(tariff, has_ev):
 async def test_created_with_a_car_and_an_electricity_tariff(
     hass, tariff, has_ev, created
 ) -> None:
-    hass.data.setdefault(DOMAIN, {})["E1"] = _setup_data(tariff, has_ev)
+    data = _setup_data(tariff, has_ev)
     added = []
-    await sn.async_setup_entry(hass, SimpleNamespace(entry_id="E1"), added.extend)
+    await sn.async_setup_entry(
+        hass, SimpleNamespace(entry_id="E1", runtime_data=data), added.extend
+    )
     found = [e for e in added if isinstance(e, sn.EonNextPlannedCostSensor)]
     assert len(found) == int(created)
     if created:
-        assert found[0]._ev is hass.data[DOMAIN]["E1"].ev
-    hass.data.pop(DOMAIN)
+        assert found[0]._ev is data.ev

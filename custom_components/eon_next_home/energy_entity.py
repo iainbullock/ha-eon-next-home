@@ -28,7 +28,7 @@ class EonNextTariffEntity(CoordinatorEntity[EonNextTariffCoordinator]):
         super().__init__(coordinator)
         self.fuel = fuel
         self._attr_unique_id = f"{coordinator.account_number}_{fuel}_{key}"
-        self._attr_device_info = coordinator.device_info
+        self._attr_device_info = coordinator.meter_device_info(fuel)
         self._unsub_boundary: CALLBACK_TYPE | None = None
 
     @property
@@ -139,6 +139,9 @@ class EonNextCheapRateEntity(EonNextTariffEntity):
         """Why electricity is cheap right now: "off_peak", "smart_charge_slot" or None.
 
         Off-peak wins when both apply. None if the tariff has no off-peak rate.
+        A smart slot only counts while E.ON's plan is being read: once the EV
+        updates are failing (past the blips they ride out), the last plan read
+        may have changed since, so only the tariff's own off-peak hours count.
         """
         tariff = self.tariff
         if not tariff or tariff.off_peak_rate is None:
@@ -147,7 +150,9 @@ class EonNextCheapRateEntity(EonNextTariffEntity):
         rate = tariff.rate_at(now)
         if rate is not None and rate <= tariff.off_peak_rate:
             return "off_peak"
-        if any(start <= now < end for start, end in smart_slots(self._ev.data)):
+        if self._ev.last_update_success and any(
+            start <= now < end for start, end in smart_slots(self._ev.data)
+        ):
             return "smart_charge_slot"
         return None
 

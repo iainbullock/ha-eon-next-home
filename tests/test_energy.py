@@ -296,38 +296,95 @@ async def test_entities_and_boundaries(
     fake = FakeKraken()
     await _setup(hass, fake)
 
-    rate = hass.states.get("sensor.e_on_next_energy_electricity_current_rate")
+    rate = hass.states.get("sensor.e_on_next_electricity_meter_current_rate")
     assert rate is not None, [s.entity_id for s in hass.states.async_all()]
     assert float(rate.state) == pytest.approx(0.07619)
     assert rate.attributes["unit_of_measurement"] == "GBP/kWh"
     assert rate.attributes["next_rate"] == pytest.approx(0.24355)
     assert rate.attributes["current_rate_ends"] == "2026-11-03T06:00:00+00:00"
     assert (
-        hass.states.get("binary_sensor.e_on_next_energy_electricity_off_peak").state
+        hass.states.get("binary_sensor.e_on_next_electricity_meter_off_peak").state
         == "on"
     )
     assert float(
-        hass.states.get("sensor.e_on_next_energy_gas_current_rate").state
+        hass.states.get("sensor.e_on_next_gas_meter_current_rate").state
     ) == pytest.approx(0.0628005)
     assert float(
-        hass.states.get("sensor.e_on_next_energy_electricity_standing_charge").state
+        hass.states.get("sensor.e_on_next_electricity_meter_standing_charge").state
     ) == pytest.approx(0.57143)
-    assert hass.states.get("binary_sensor.e_on_next_energy_gas_off_peak") is None
+    assert hass.states.get("binary_sensor.e_on_next_gas_meter_off_peak") is None
 
     freezer.move_to("2026-11-03T06:00:01+00:00")
     async_fire_time_changed(hass)
     await hass.async_block_till_done()
     assert float(
-        hass.states.get("sensor.e_on_next_energy_electricity_current_rate").state
+        hass.states.get("sensor.e_on_next_electricity_meter_current_rate").state
     ) == pytest.approx(0.24355)
     assert (
-        hass.states.get("binary_sensor.e_on_next_energy_electricity_off_peak").state
+        hass.states.get("binary_sensor.e_on_next_electricity_meter_off_peak").state
         == "off"
     )
 
 
 async def _no_sleep(_seconds: float) -> None:
     """The frozen test clock never lets the pause between pages elapse."""
+
+
+@patch("custom_components.eon_next_home.energy.asyncio.sleep", lambda _s: _no_sleep(_s))  # noqa: PLW0108 - _no_sleep is defined below
+async def test_a_cost_that_arrives_late_is_repaired_by_the_overlap(
+    recorder_mock,
+    hass: HomeAssistant,
+    enable_custom_integrations,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """An hour imported before E.ON priced it is fixed by the next import.
+
+    Until then it counts the cost E.ON had given (none, for the unpriced
+    half-hours); the 3-day overlap re-reads it, and the running total is
+    rebuilt from before the overlap, so it comes out right once priced.
+    """
+    freezer.move_to("2026-11-03T21:00:00+00:00")
+    fake = FakeKraken()
+    first_day = datetime(2026, 10, 7, tzinfo=UTC)
+    fake.readings["electricity"] = _half_hours(first_day, 48 * 26, 0.25, 24.355)
+    fake.readings["gas"] = _half_hours(first_day, 48 * 26, 0.5, 6.28005)
+    # The last three half-hours of the latest day have no cost yet
+    unpriced = fake.readings["electricity"][-3:]
+    priced = [r["metaData"] for r in unpriced]
+    for row in unpriced:
+        row["metaData"] = {"statistics": []}
+    entry = await _setup(hass, fake)
+    await async_wait_recording_done(hass)
+
+    cost_id = statistic_id(ACCOUNT, "electricity", "cost")
+    per_half_hour = 0.25 * 0.24355
+    cost = await _hourly(hass, cost_id)
+    assert cost[-1]["sum"] == pytest.approx(per_half_hour * (48 * 26 - 3), rel=1e-6)
+    assert cost[-1]["state"] == pytest.approx(0.0)
+    assert cost[-2]["state"] == pytest.approx(per_half_hour, abs=1e-4)
+
+    # A day later E.ON has priced them, and the next day has arrived
+    for row, meta in zip(unpriced, priced, strict=True):
+        row["metaData"] = meta
+    fake.readings["electricity"] += _half_hours(
+        first_day + timedelta(days=26), 48, 0.25, 24.355
+    )
+    freezer.move_to("2026-11-04T21:00:00+00:00")
+    data = entry.runtime_data
+    with patch(
+        "custom_components.eon_next_home.coordinator.EonNextEVCoordinator.async_graphql_query",
+        new=lambda self, q, v=None: fake.query(self, q, v),
+    ):
+        await data.consumption.async_refresh()
+        await hass.async_block_till_done()
+    await async_wait_recording_done(hass)
+
+    cost = await _hourly(hass, cost_id)
+    assert len(cost) == 24 * 27
+    assert cost[24 * 26 - 1]["state"] == pytest.approx(2 * per_half_hour, abs=1e-4)
+    assert cost[-1]["sum"] == pytest.approx(per_half_hour * 48 * 27, rel=1e-6)
+    sums = [r["sum"] for r in cost]
+    assert sums == sorted(sums)
 
 
 @patch("custom_components.eon_next_home.energy.asyncio.sleep", lambda _s: _no_sleep(_s))  # noqa: PLW0108 - _no_sleep is defined below
@@ -359,7 +416,7 @@ async def test_statistics_backfill_and_overlap(
     assert gas[-1]["sum"] == pytest.approx(0.5 * 48 * 26)
 
     readings_up_to = hass.states.get(
-        "sensor.e_on_next_energy_electricity_readings_up_to"
+        "sensor.e_on_next_electricity_meter_readings_up_to"
     )
     assert readings_up_to.state == "2026-11-02T00:00:00+00:00"
 
@@ -369,7 +426,7 @@ async def test_statistics_backfill_and_overlap(
     corrected = fake.readings["electricity"][48 * 25]  # inside the 3-day overlap
     corrected["value"] = f"{0.75:.18f}"
     freezer.move_to("2026-11-04T21:00:00+00:00")
-    data = hass.data[DOMAIN][entry.entry_id]
+    data = entry.runtime_data
     with patch(
         "custom_components.eon_next_home.coordinator.EonNextEVCoordinator.async_graphql_query",
         new=lambda self, q, v=None: fake.query(self, q, v),
@@ -387,7 +444,7 @@ async def test_statistics_backfill_and_overlap(
     sums = [r["sum"] for r in rows]
     assert sums == sorted(sums)  # never decreases across the re-imported boundary
     assert (
-        hass.states.get("sensor.e_on_next_energy_electricity_readings_up_to").state
+        hass.states.get("sensor.e_on_next_electricity_meter_readings_up_to").state
         == "2026-11-03T00:00:00+00:00"
     )
 
@@ -407,14 +464,14 @@ async def test_full_reimport_after_upgrade(
     entry = await _setup(hass, fake)
     await async_wait_recording_done(hass)
     assert entry.data["statistics_version"] == 2
-    data = hass.data[DOMAIN][entry.entry_id]
+    data = entry.runtime_data
 
     # Pretend this entry was imported by 1.3.0, with a stale cost
     hass.config_entries.async_update_entry(
         entry, data={**entry.data, "statistics_version": 1}
     )
     await hass.async_block_till_done()
-    assert hass.data[DOMAIN][entry.entry_id] is data  # a data change doesn't reload
+    assert entry.runtime_data is data  # a data change doesn't reload
     with patch(
         "custom_components.eon_next_home.coordinator.EonNextEVCoordinator.async_graphql_query",
         new=lambda self, q, v=None: fake.query(self, q, v),
@@ -447,7 +504,7 @@ async def test_failed_reimport_resumes(
     fake.readings["electricity"] = _half_hours(first_day, 48 * 26, 0.25, 24.355)
     entry = await _setup(hass, fake)
     await async_wait_recording_done(hass)
-    data = hass.data[DOMAIN][entry.entry_id]
+    data = entry.runtime_data
     hass.config_entries.async_update_entry(
         entry, data={**entry.data, "statistics_version": 1}
     )
@@ -529,7 +586,7 @@ async def test_readings_stale_sensor(
         datetime(2026, 10, 30, tzinfo=UTC), 48 * 3, 0.25, 24.355
     )
     entry = await _setup(hass, fake)
-    elec = "binary_sensor.e_on_next_energy_electricity_readings_stale"
+    elec = "binary_sensor.e_on_next_electricity_meter_readings_stale"
     # Days pass in this test, so every coordinator polls: keep E.ON faked throughout
     with patch(
         "custom_components.eon_next_home.coordinator.EonNextEVCoordinator.async_graphql_query",
@@ -543,12 +600,12 @@ async def test_readings_stale_sensor(
         assert state.attributes["last_import_succeeded"] is True
         # Gas is supplied (it has a tariff) but E.ON has never sent a reading
         assert (
-            hass.states.get("binary_sensor.e_on_next_energy_gas_readings_stale").state
+            hass.states.get("binary_sensor.e_on_next_gas_meter_readings_stale").state
             == "unknown"
         )
 
         # E.ON goes quiet and the next import fails: still available, still judged on the last reading
-        data = hass.data[DOMAIN][entry.entry_id]
+        data = entry.runtime_data
         with patch.object(
             type(data.consumption),
             "_async_import_fuel",

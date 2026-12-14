@@ -3,9 +3,12 @@
     "step": {
       "user": {
         "title": "E.ON Next Home",
-        "description": "E.ON Next no longer supports email and password sign-in for integrations. Enter your E.ON Next account API key (it starts with sk_live_). See the README for how to get one.",
+        "description": "Enter your E.ON Next account API key. It starts with sk_live_. E.ON Next's website doesn't show it, so sign in at eonnext.com and follow the [setup guide]({key_help_url}) to get it in one step on a computer.",
         "data": {
           "api_key": "API key"
+        },
+        "data_description": {
+          "api_key": "Your E.ON Next account API key, which starts with sk_live_. The README explains how to get it."
         }
       },
       "account": {
@@ -13,13 +16,19 @@
         "description": "Your login can see more than one E.ON Next account (for example an import account and a solar export account). Choose the account that has your smart charger or EV.",
         "data": {
           "account_number": "Account number"
+        },
+        "data_description": {
+          "account_number": "The E.ON Next account to use, as shown on your bills."
         }
       },
       "reauth_confirm": {
         "title": "Re-authenticate E.ON Next Home",
-        "description": "E.ON Next no longer accepts the saved login. Since October 2026 integrations must use an account API key (it starts with sk_live_). See the README for how to get one.",
+        "description": "E.ON Next no longer accepts the saved key. Enter your current account API key (it starts with sk_live_). The [setup guide]({key_help_url}) shows how to get it from eonnext.com in one step.",
         "data": {
           "api_key": "API key"
+        },
+        "data_description": {
+          "api_key": "Your E.ON Next account API key, which starts with sk_live_. The README explains how to get it."
         }
       },
       "reconfigure": {
@@ -27,13 +36,18 @@
         "description": "Choose which E.ON Next account this integration should use.",
         "data": {
           "account_number": "Account number"
+        },
+        "data_description": {
+          "account_number": "The E.ON Next account to use, as shown on your bills."
         }
       }
     },
     "error": {
       "cannot_connect": "Unable to connect to E.ON Next. Check your internet connection and try again.",
       "invalid_auth": "E.ON Next rejected this API key. Check it was copied in full, and that it hasn't been replaced by generating a new one.",
-      "unknown": "An unexpected error occurred. Please check the Home Assistant logs for details."
+      "unknown": "An unexpected error occurred. Please check the Home Assistant logs for details.",
+      "invalid_key_format": "This doesn't look like an E.ON Next API key. Keys start with sk_live_. Make sure you copied the key itself, not a browser sign-in token or your account number.",
+      "masked_key": "This is the hidden version of your key (with *s), which E.ON shows once a key exists. Use the full key you saved when it was created, or follow the setup guide to replace it."
     },
     "abort": {
       "already_configured": "This E.ON Next account is already configured.",
@@ -55,6 +69,7 @@
           "adaptive_polling": "Adaptive polling"
         },
         "data_description": {
+          "scan_interval": "How often to check E.ON Next for charger and smart charging updates. Meter readings and tariffs follow their own schedule.",
           "adaptive_polling": "Poll every 2 minutes for 15 minutes after the car is plugged in or unplugged or E.ON changes its plan. Otherwise the scan interval above."
         }
       }
@@ -75,6 +90,10 @@
       "name": "Set charge preferences",
       "description": "Sets the EV's target charge, ready-by time or both in one go, then checks E.ON Next kept them. A value you leave out is kept as E.ON Next holds it now.",
       "fields": {
+        "expected_vehicle_id": {
+          "name": "Expected vehicle ID",
+          "description": "Only change this car: if E.ON Next is linked to a different car, or none, nothing is changed. Use the vehicle_id attribute of the Vehicle sensor while E.ON Next is linked to that car."
+        },
         "config_entry_id": {
           "name": "E.ON Next account",
           "description": "Only needed if more than one E.ON Next account is set up."
@@ -86,6 +105,10 @@
         "ready_by": {
           "name": "Ready by",
           "description": "Have the car charged by this time. Seconds are dropped: the time is sent to E.ON Next as hours and minutes."
+        },
+        "wait_for_plan": {
+          "name": "Wait for the plan",
+          "description": "Wait up to 10 minutes for E.ON Next to re-plan, then return the new plan with the response."
         }
       }
     },
@@ -93,9 +116,17 @@
       "name": "Re-plan charging",
       "description": "Asks E.ON Next to plan the charging again, by moving the target charge 5% and straight back. Use it when E.ON's planned slots don't line up with the ready-by time.",
       "fields": {
+        "expected_vehicle_id": {
+          "name": "Expected vehicle ID",
+          "description": "Only change this car: if E.ON Next is linked to a different car, or none, nothing is changed. Use the vehicle_id attribute of the Vehicle sensor while E.ON Next is linked to that car."
+        },
         "config_entry_id": {
           "name": "E.ON Next account",
           "description": "Only needed if more than one E.ON Next account is set up."
+        },
+        "wait_for_plan": {
+          "name": "Wait for the plan",
+          "description": "Wait up to 10 minutes for E.ON Next to re-plan, then return the new plan with the response."
         }
       }
     }

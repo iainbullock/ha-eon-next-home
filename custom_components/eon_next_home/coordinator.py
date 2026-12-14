@@ -12,7 +12,11 @@ import aiohttp
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_API_KEY
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
+from homeassistant.exceptions import (
+    ConfigEntryAuthFailed,
+    HomeAssistantError,
+    ServiceValidationError,
+)
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.device_registry import DeviceInfo
@@ -42,10 +46,13 @@ from .const import (
     DEVICE_NAME,
     DISPATCH_TYPE_SOURCES,
     DOMAIN,
+    EVENT_PLAN_CHANGED,
     EVENT_PREFERENCES_CHANGED,
     ISSUE_VEHICLE_LINK,
     MIN_SCAN_INTERVAL,
     MUTATION_SET_DEVICE_PREFS,
+    PLAN_CHECK_SECONDS,
+    PLAN_CHECKS,
     QUERY_DEVICE_PREFERENCES,
     QUERY_DISPATCHES,
     QUERY_EV_DATA,
@@ -159,6 +166,18 @@ class RidesOutBlips:
         return self.data
 
 
+class GraphQLError(UpdateFailed):
+    """E.ON answered the request, but with errors (a rate limit among them)."""
+
+
+class TokenRefreshError(UpdateFailed):
+    """Getting a new token failed: a slow or failing token exchange.
+
+    Kept apart from the query it came before (or after a 401), which may never
+    have been sent: a token timeout is no reason to split a readings query.
+    """
+
+
 class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]]):
     """Coordinator that owns the API session and keeps tokens fresh."""
 
@@ -204,6 +223,11 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
         self._scan_interval = timedelta(minutes=scan_minutes)
         self._last_seen: tuple[Any, ...] | None = None
         self._busy_until: datetime | None = None
+        # plan_changed: the plan last announced (or first seen) for this car, and
+        # whether a poll has just found it emptied (announced only if the next
+        # poll agrees, as E.ON clears the old slots before adding new ones)
+        self._announced_plan: list[dict[str, Any]] | None = None
+        self._plan_emptied = False
 
     # ── Session and CDN-block pause ────────────────────────────────────────────
 
@@ -259,9 +283,7 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
         return _ev_device(self.data).get("id")
 
     async def async_set_preferences(
-        self,
-        departure_time: str,
-        target_soc: int,
+        self, departure_time: str, target_soc: int, device_id: str
     ) -> None:
         """Write the ready-by time and target SoC via setDevicePreferences.
 
@@ -269,14 +291,10 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
         Kraken keeps one schedule per day but rejects a write whose days differ
         ("Serializer validation error"), and the E.ON Next app and E.ON's own
         updates (e.g. copying the car's charge limit) always set every day the
-        same. So the new values go to all seven days.
+        same. So the new values go to all seven days. device_id is the car E.ON
+        reported as linked just before the write (see _checked_vehicle), never
+        the one from the last poll.
         """
-        device_id = self.ev_device_id or self.device_id
-        if not device_id:
-            raise HomeAssistantError(
-                "Can't set charging preferences: the EV's device ID isn't known yet"
-            )
-
         schedules = [
             {"dayOfWeek": day, "time": departure_time[:5], "max": target_soc}
             for day in (*WEEKDAYS, *WEEKEND)
@@ -300,6 +318,7 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
         ready_by: str | None = None,
         *,
         announce: bool = True,
+        expected_vehicle_id: str | None = None,
     ) -> dict[str, Any]:
         """Set the target charge and/or ready-by time, and confirm E.ON kept them.
 
@@ -315,21 +334,38 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
         if target_soc is None and ready_by is None:
             raise HomeAssistantError("Give a target charge, a ready-by time or both")
         async with self._prefs_lock:
-            return await self._async_write_preferences(target_soc, ready_by, announce)
+            return await self._async_write_preferences(
+                target_soc, ready_by, announce, expected_vehicle_id
+            )
 
     async def _async_write_preferences(
-        self, target_soc: int | None, ready_by: str | None, announce: bool
+        self,
+        target_soc: int | None,
+        ready_by: str | None,
+        announce: bool,
+        expected_vehicle_id: str | None,
+        expected_target: int | None = None,
     ) -> dict[str, Any]:
-        """async_set_charge_preferences, for a caller already holding _prefs_lock."""
+        """async_set_charge_preferences, for a caller already holding _prefs_lock.
+
+        With expected_target, nothing is sent unless E.ON still holds that
+        target (TargetChangedError): a replan uses it so a change made in the
+        E.ON Next app part-way through isn't overwritten.
+        """
         self._prefs_version += 1
         self._prefs_writing += 1
         try:
             now = await self._async_read_preferences()
-            ev = _ev_device(now)
+            ev = _checked_vehicle(now, expected_vehicle_id)
             if self._note_outside_change(self.data, now):
                 self._show_schedules(ev.get("id"), _schedules_of(ev))
             previous = _schedules_of(ev)
             current = describe_preferences(previous)
+            if (
+                expected_target is not None
+                and current["target_charge"] != expected_target
+            ):
+                raise TargetChangedError(current["target_charge"])
             if target_soc is None:
                 target_soc = current["target_charge"] or DEFAULT_TARGET_SOC
             if ready_by is None:
@@ -337,14 +373,22 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
             target_soc = int(target_soc)
             ready_by = ready_by[:5]
 
-            await self.async_set_preferences(ready_by, target_soc)
+            await self.async_set_preferences(ready_by, target_soc, ev["id"])
+            # E.ON re-plans after a change: look again soon
+            self._start_busy()
             return await self._async_confirm_preferences(
-                ready_by, target_soc, ev.get("id"), previous, announce
+                ready_by,
+                target_soc,
+                ev["id"],
+                previous,
+                announce,
             )
         finally:
             self._prefs_writing -= 1
 
-    async def async_replan(self) -> dict[str, Any]:
+    async def async_replan(
+        self, expected_vehicle_id: str | None = None
+    ) -> dict[str, Any]:
         """Ask E.ON to plan the charging again.
 
         E.ON re-plans whenever the preferences change, so the target charge is
@@ -355,9 +399,13 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
         # Both writes are made in one turn, so no other write can read the
         # nudged target in between and send it back as the real one
         async with self._prefs_lock:
-            current = describe_preferences(
-                _schedules_of(_ev_device(await self._async_read_preferences()))
+            ev = _checked_vehicle(
+                await self._async_read_preferences(), expected_vehicle_id
             )
+            # Both steps go to this car: if E.ON switches car in between, the
+            # restore is refused rather than sending this car's target to another
+            vehicle_id = ev["id"]
+            current = describe_preferences(_schedules_of(ev))
             # Nothing to re-plan: writing defaults would create settings the
             # owner never chose
             if current["target_charge"] is None or current["ready_by"] is None:
@@ -367,19 +415,220 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
             target = current["target_charge"]
             nudge = target - 5 if target - 5 >= 10 else target + 5
             # Only the target is given: each write keeps the ready-by time E.ON holds
-            await self._async_write_preferences(
-                nudge, None, False
-            )  # pragma: no mutate: None and False are both falsy
+            try:
+                await self._async_write_preferences(
+                    nudge, None, False, vehicle_id, target
+                )  # pragma: no mutate: None and False are both falsy
+            except ServiceValidationError:
+                # Refused before anything was written
+                raise
+            except TargetChangedError as err:
+                # Changed (in the E.ON Next app, say) since it was read above:
+                # nothing was sent, and that change makes E.ON plan again anyway
+                raise HomeAssistantError(
+                    f"E.ON Next's target charge changed from {target}% to "
+                    f"{err.found} just before re-planning, so nothing was sent"
+                ) from err
+            except VehicleSwitchedError as err:
+                # The nudge was sent, then E.ON reported another car
+                raise HomeAssistantError(
+                    f"E.ON Next switched car part-way through re-planning, so vehicle "
+                    f"{vehicle_id} may have been left at {nudge}%"
+                ) from err
+            except HomeAssistantError as err:
+                # E.ON may have taken the nudge (a failed read-back, say), and the
+                # restore won't run, so say where the target may have been left
+                raise HomeAssistantError(
+                    f"E.ON Next may have been left at {nudge}% while re-planning: {err}"
+                ) from err
             try:
                 result = await self._async_write_preferences(
-                    target, None, False
+                    target, None, False, vehicle_id, nudge
                 )  # pragma: no mutate: None and False are both falsy
+            except TargetChangedError as err:
+                # Someone set a target of their own after the nudge: keep it
+                # rather than putting the old one back over it. One set to the
+                # nudged value itself can't be told from the nudge (E.ON gives
+                # no revision to compare), so that one is still restored
+                raise HomeAssistantError(
+                    f"E.ON Next's target charge was changed to {err.found} while "
+                    f"re-planning, so it was kept rather than put back to {target}%"
+                ) from err
+            except ServiceValidationError as err:
+                # The guard refused the restore: E.ON switched car after the nudge
+                raise HomeAssistantError(
+                    f"E.ON Next switched car part-way through re-planning, so vehicle "
+                    f"{vehicle_id} was left at {nudge}%"
+                ) from err
+            except VehicleSwitchedError as err:
+                # The restore was sent to the right car, then E.ON reported
+                # another, so whether that car took it is unknown
+                raise HomeAssistantError(
+                    f"Re-planning sent vehicle {vehicle_id} back to {target}%, but "
+                    f"E.ON Next switched car before that could be confirmed, so its "
+                    f"target is unknown"
+                ) from err
             except HomeAssistantError as err:
                 raise HomeAssistantError(
                     f"E.ON Next may have been left at {nudge}% while re-planning: {err}"
                 ) from err
         await self.async_request_refresh()
         return result
+
+    async def async_linked_vehicle_id(self) -> str | None:
+        """The car E.ON reports as linked right now (read fresh, not polled)."""
+        return _ev_device(await self._async_read_preferences()).get("id")
+
+    async def async_planned_dispatches(
+        self, device_id: str | None
+    ) -> list[dict[str, Any]]:
+        """E.ON's planned slots for this car as it holds them now (empty with no car)."""
+        if not device_id:
+            return []
+        data = await self.async_graphql_query(QUERY_DISPATCHES, {"deviceId": device_id})
+        return data.get("flexPlannedDispatches") or []
+
+    def polled_plan(self, device_id: str | None) -> list[dict[str, Any]] | None:
+        """E.ON's planned slots for this car as of the last poll; None if unknown.
+
+        None when the last poll was for another car, or there hasn't been one.
+        """
+        data = self.data or {}
+        if not device_id or _ev_device(data).get("id") != device_id:
+            return None
+        return data.get("flexPlannedDispatches") or []
+
+    async def async_wait_for_new_plan(
+        self,
+        before: list[dict[str, Any]] | None,
+        device_id: str | None,
+        *,
+        compared: bool = True,
+    ) -> dict[str, Any]:
+        """Wait until E.ON's plan for `device_id` differs from `before`.
+
+        Checked every PLAN_CHECK_SECONDS for up to PLAN_WAIT_MINUTES; a new plan
+        counts once two checks in a row agree on it. Slots that have finished
+        are left out of every comparison, as E.ON drops them from its plan as
+        they end. Returns the plan (see describe_plan) with changed: True, or
+        the plan as it stands with changed: False if E.ON didn't change it in
+        time - it may have kept the same slots.
+
+        With compared False, `before` is only the last poll's plan (the plan
+        couldn't be read just before the change): it still decides when to
+        stop waiting, but it may be out of date, so changed is None. With no
+        `before` at all, the plan is the first one two checks agree on.
+
+        A check that fails is skipped; if every one fails, that's an error. So
+        is E.ON switching to another car while waiting: its plan can't be
+        compared with this one's.
+        """
+        plan: list[dict[str, Any]] | None = None
+        earlier: list[dict[str, Any]] | None = None  # the plan read before `plan`
+        settling: list[dict[str, Any]] | None = None
+        failed: UpdateFailed | None = (
+            None  # pragma: no mutate: always set before it is read
+        )
+        for _ in range(PLAN_CHECKS):
+            await asyncio.sleep(PLAN_CHECK_SECONDS)
+            # The preferences are already set: one failed look shouldn't lose that
+            looked: list[dict[str, Any]] | None = None
+            try:
+                looked = await self.async_planned_dispatches(device_id)
+            except UpdateFailed as err:
+                _LOGGER.debug("Couldn't check E.ON Next's plan, trying again: %s", err)
+                failed = err
+            # Polls carry on meanwhile and follow E.ON to the car it's linked to
+            if self.device_id != device_id:
+                raise HomeAssistantError(
+                    "The charging preferences were set, but E.ON Next switched "
+                    "to another car while waiting for its plan"
+                )
+            if looked is None:
+                continue
+            earlier, plan = plan, looked
+            now = dt_util.utcnow()
+            key = _live_key(plan, now)
+            # Changed, and the same on the next look: E.ON has finished re-planning
+            # rather than been caught part-way (between clearing and adding slots)
+            if settling is not None and key == _live_key(settling, now):
+                break
+            new = before is None or key != _live_key(before, now)
+            settling = plan if new else None
+        if plan is None:
+            raise HomeAssistantError(
+                f"The charging preferences were set, but E.ON Next's plan couldn't be read: {failed}"
+            )
+        now = dt_util.utcnow()
+        changed = (
+            _live_key(plan, now) != _live_key(before, now)
+            if compared and before is not None
+            else None
+        )
+        # Whether the last two plans read agree: always so when a new plan
+        # ended the wait, but not when time ran out on one read only once, which
+        # E.ON may still have been part-way through making
+        settled = earlier is not None and _live_key(earlier, now) == _live_key(
+            plan, now
+        )
+        return {"changed": changed, "settled": settled, **describe_plan(plan)}
+
+    def _start_busy(self) -> None:
+        """Adaptive polling: poll every MIN_SCAN_INTERVAL minutes for a while now.
+
+        Called after a preference write, as E.ON re-plans after a change. The
+        caller's refresh picks the new interval up.
+        """
+        if self._adaptive:
+            self._busy_until = dt_util.utcnow() + timedelta(
+                minutes=ADAPTIVE_BUSY_MINUTES
+            )
+            self.update_interval = min(
+                self._scan_interval, timedelta(minutes=MIN_SCAN_INTERVAL)
+            )
+
+    def _note_plan_change(
+        self, old: dict[str, Any] | None, new: dict[str, Any]
+    ) -> None:
+        """Fire plan_changed when E.ON's planned slots for the same car have changed.
+
+        Nothing on the first poll (nothing to compare with) or when the car
+        changes. Slots are compared by start, end and type, not kWh, which E.ON
+        recalculates as the car's charge updates, and slots that have finished
+        are left out: E.ON drops them from its plan as they end. A plan that
+        is suddenly empty is only announced if the next poll finds it empty
+        too, as E.ON clears the old slots before adding the new ones.
+        """
+        old_ev, new_ev = _ev_device(old), _ev_device(new)
+        after = new.get("flexPlannedDispatches") or []
+        before = self._announced_plan
+        if before is None or not old or old_ev.get("id") != new_ev.get("id"):
+            self._announced_plan, self._plan_emptied = after, False
+            return
+        now = dt_util.utcnow()
+        live = _live(after, now)
+        if _live_key(before, now) == _plan_key(live):
+            # Same slots (perhaps new kWh): keep the latest for previous_*
+            self._announced_plan, self._plan_emptied = after, False
+            return
+        if not live and not self._plan_emptied:
+            self._plan_emptied = True
+            return
+        self._announced_plan, self._plan_emptied = after, False
+        was, now_plan = describe_plan(before), describe_plan(after)
+        self.hass.bus.async_fire(
+            EVENT_PLAN_CHANGED,
+            {
+                "config_entry_id": self._entry.entry_id,
+                "device_id": new_ev.get("id"),
+                "vehicle": new_ev.get("name"),
+                **now_plan,
+                "previous_start": was["start"],
+                "previous_end": was["end"],
+                "previous_energy_kwh": was["energy_kwh"],
+                "previous_slots": was["slots"],
+            },
+        )
 
     async def _async_read_preferences(self) -> dict[str, Any]:
         """The account's devices with their preferences, as E.ON holds them now."""
@@ -391,7 +640,7 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
         self,
         ready_by: str,
         target_soc: int,
-        device_id: str | None,
+        device_id: str,
         previous: list[dict[str, Any]],
         announce: bool,
     ) -> dict[str, Any]:
@@ -409,7 +658,9 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
         for attempt in range(2):
             if attempt:
                 await asyncio.sleep(CONFIRM_RETRY_DELAY)
-            ev = _ev_device(await self._async_read_preferences())
+            ev = _checked_vehicle(
+                await self._async_read_preferences(), device_id, written=True
+            )
             schedules = _schedules_of(ev)
             if normalise_schedules(schedules) == expected:
                 break
@@ -424,7 +675,6 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
             # now - unless E.ON simply ignored the write and nothing changed.
             if (
                 announce
-                and ev.get("id") == device_id
                 and normalise_schedules(schedules)
                 and normalise_schedules(schedules) != normalise_schedules(previous)
             ):
@@ -437,7 +687,8 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
             )
         if announce and normalise_schedules(previous) != expected:
             self._fire_preferences_changed("home_assistant", previous, schedules, ev)
-        return held
+        # The car read back holding them: the one the write went to
+        return {**held, "vehicle_id": device_id}
 
     def _show_schedules(
         self, device_id: str | None, schedules: list[dict[str, Any]]
@@ -604,6 +855,7 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
             data = self._keep_shown_preferences(data)
         else:
             self._note_outside_change(self.data, data)
+        self._note_plan_change(self.data, data)
         if self._adaptive:
             self._adapt_interval(data)
         return _with_legacy_keys(data)
@@ -753,6 +1005,16 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
             raise UpdateFailed(
                 f"Token refresh failed — connection error: {err}"
             ) from err
+        except TimeoutError as err:
+            raise TokenRefreshError("Timed out getting a new E.ON Next token") from err
+        except aiohttp.ClientResponseError as err:
+            if is_edge_block(err.status, err.headers or {}):
+                # The CDN: _async_graphql pauses requests for a while
+                raise
+            raise TokenRefreshError(
+                f"Token refresh failed — E.ON Next API error {err.status}: "
+                f"{err.message}"
+            ) from err
 
         self._token = token
         self._token_expiry = expiry
@@ -822,6 +1084,11 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
             raise UpdateFailed(
                 f"E.ON Next API error {err.status}: {err.message}"
             ) from err
+        except aiohttp.ClientError as err:
+            # Anything else on the wire, e.g. the connection dropping part-way
+            # through E.ON's answer: a failed request like any other, so the
+            # retries and ride-outs apply rather than an unexpected error
+            raise UpdateFailed(f"Lost the connection to E.ON Next: {err}") from err
 
         self._blocked_until = 0.0  # pragma: no mutate: the setter treats None like 0.0
         return data
@@ -863,7 +1130,7 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
                 )
             msgs = [_describe_graphql_error(e) for e in result["errors"]]
             prefix = "GraphQL mutation failed" if mutation else "GraphQL errors"
-            raise UpdateFailed(f"{prefix}: {'; '.join(msgs)}")
+            raise GraphQLError(f"{prefix}: {'; '.join(msgs)}")
 
         return result.get("data", {})
 
@@ -880,6 +1147,50 @@ def _ev_device(data: dict[str, Any] | None) -> dict[str, Any]:
             if d.get("deviceType") == "ELECTRIC_VEHICLES"
         ),
         {},
+    )
+
+
+class VehicleSwitchedError(HomeAssistantError):
+    """Preferences were sent, but E.ON then reported another car (or none)."""
+
+
+class TargetChangedError(HomeAssistantError):
+    """The target charge wasn't what a replan step expected, so nothing was sent."""
+
+    def __init__(self, found: int | None) -> None:
+        """Record the target E.ON holds now (None if it holds none)."""
+        self.found = "none" if found is None else f"{found}%"
+        super().__init__(f"E.ON Next's target charge is now {self.found}")
+
+
+def _checked_vehicle(
+    data: dict[str, Any], expected: str | None, *, written: bool = False
+) -> dict[str, Any]:
+    """The linked vehicle in freshly read data, checked against an action's target.
+
+    Without `expected` it's simply the linked vehicle, which must exist: a
+    write never falls back to the car from the last poll. Before a write, another
+    car (or none) is the caller's mistake and nothing has changed
+    (ServiceValidationError); after one (`written`, with `expected` the car
+    written to), E.ON has switched car since, so what was sent can't be
+    confirmed (VehicleSwitchedError).
+    """
+    ev = _ev_device(data)
+    if ev.get("id") and expected in (None, ev["id"]):
+        return ev
+    found = ev.get("name") or ev.get("id") or "no vehicle"
+    if written:
+        raise VehicleSwitchedError(
+            f"The charging preferences were sent to vehicle {expected}, but E.ON "
+            f"Next now reports {found}, so they couldn't be confirmed"
+        )
+    if expected is None:
+        raise ServiceValidationError(
+            "E.ON Next has no car linked, so there's nothing to set; nothing was "
+            "changed"
+        )
+    raise ServiceValidationError(
+        f"E.ON Next is linked to {found}, not vehicle {expected}; nothing was changed"
     )
 
 
@@ -949,6 +1260,76 @@ def _soc(value: Any) -> int | None:
         return None
 
 
+def _plan_key(dispatches: list[dict[str, Any]]) -> tuple[tuple[Any, Any, Any], ...]:
+    """What makes a plan different: each slot's start, end and type."""
+    return tuple((d.get("start"), d.get("end"), d.get("type")) for d in dispatches)
+
+
+def _live(dispatches: list[dict[str, Any]], now: datetime) -> list[dict[str, Any]]:
+    """The slots that haven't finished by `now`.
+
+    E.ON drops a slot from its plan once it ends, which isn't a new plan. A
+    slot whose end can't be read is kept: there's no telling it has finished.
+    """
+    live = []
+    for dispatch in dispatches:
+        end = dt_util.parse_datetime(
+            dispatch.get("end")
+            or ""  # pragma: no mutate: parse_datetime("") and ("XXXX") are both None
+        )
+        if end is None or end.tzinfo is None or end > now:
+            live.append(dispatch)
+    return live
+
+
+def _live_key(
+    dispatches: list[dict[str, Any]], now: datetime
+) -> tuple[tuple[Any, Any, Any], ...]:
+    """The plan's key (see _plan_key) leaving out slots finished by `now`."""
+    return _plan_key(_live(dispatches, now))
+
+
+def describe_plan(dispatches: list[dict[str, Any]]) -> dict[str, Any]:
+    """A plan as an action response or event: its first start, last end and kWh.
+
+    energy_kwh is the total E.ON expects to add, as a positive number (E.ON
+    reports it negative); None if any slot doesn't say. Times are as E.ON
+    sends them (ISO 8601). Start and end are None with nothing planned.
+    """
+    slots = [
+        {
+            "start": d.get("start"),
+            "end": d.get("end"),
+            "energy_kwh": _kwh(d.get("energyAddedKwh")),
+            "source": _dispatch_source(d.get("type")),
+        }
+        for d in dispatches
+    ]
+    energy = [s["energy_kwh"] for s in slots]
+    return {
+        "start": slots[0]["start"] if slots else None,
+        "end": slots[-1]["end"] if slots else None,
+        # Each slot is already rounded to 2 places; this only drops float noise
+        "energy_kwh": None
+        if None in energy
+        else round(sum(energy), 2),  # pragma: no mutate
+        "slots": slots,
+    }
+
+
+def _dispatch_source(kind: str | None) -> str | None:
+    """A slot's type as the old plannedDispatches named it ("smart-charge")."""
+    return DISPATCH_TYPE_SOURCES.get(kind, (kind or "").lower() or None)
+
+
+def _kwh(value: Any) -> float | None:
+    """A slot's energy as positive kWh, or None if missing or not numeric."""
+    try:
+        return round(abs(float(value)), 2)
+    except (TypeError, ValueError):
+        return None
+
+
 def _with_legacy_keys(data: dict[str, Any]) -> dict[str, Any]:
     """Add the shapes the deprecated queries returned, built from the new ones.
 
@@ -991,9 +1372,7 @@ def _with_legacy_keys(data: dict[str, Any]) -> dict[str, Any]:
             "end": d.get("end"),
             "delta": d.get("energyAddedKwh"),
             "meta": {
-                "source": DISPATCH_TYPE_SOURCES.get(
-                    d.get("type"), (d.get("type") or "").lower() or None
-                ),
+                "source": _dispatch_source(d.get("type")),
                 "location": None,
             },
         }

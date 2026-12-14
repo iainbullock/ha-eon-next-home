@@ -91,7 +91,7 @@ async def _reauth(hass, entry):
     ):
         result = await entry.start_reauth_flow(hass)
         return await hass.config_entries.flow.async_configure(
-            result["flow_id"], {CONF_API_KEY: "new-key"}
+            result["flow_id"], {CONF_API_KEY: "sk_live_new"}
         )
 
 
@@ -109,7 +109,7 @@ async def test_reauth_keeps_whether_the_device_is_named_after_the_car(
     assert result["type"] == "abort"
     assert result["reason"] == "reauth_successful"
     # The new key, the cached device, and the flag only if it was there
-    assert entry.data["api_key"] == "new-key"
+    assert entry.data["api_key"] == "sk_live_new"
     assert entry.data["device_id"] == "DEV1"
     assert entry.data.get(CONF_NAME_DEVICE_AFTER_VEHICLE, False) is named_after_car
     assert entry.minor_version == 2

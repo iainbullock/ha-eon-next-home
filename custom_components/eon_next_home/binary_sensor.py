@@ -12,7 +12,6 @@ from homeassistant.components.binary_sensor import (
     BinarySensorEntity,
     BinarySensorEntityDescription,
 )
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -23,7 +22,6 @@ from homeassistant.util import dt as dt_util
 from .account import EonNextAccountCoordinator
 from .const import (
     ATTRIBUTION,
-    DOMAIN,
     NO_PLAN_GRACE_MINUTES,
     READINGS_STALE_HOURS,
     SMART_CONTROL_READY_STATES,
@@ -34,8 +32,14 @@ from .coordinator import (
     _reading,
     vehicle_link_problem,
 )
-from .energy import EonNextConsumptionCoordinator, EonNextData, EonNextTariffCoordinator
+from .energy import (
+    EonNextConfigEntry,
+    EonNextConsumptionCoordinator,
+    EonNextData,
+    EonNextTariffCoordinator,
+)
 from .energy_entity import EonNextCheapRateEntity, EonNextTariffEntity, smart_slots
+from .meter_info import EonNextMeterEntity, EonNextMeterInfoCoordinator, meter_fuels
 
 
 def _smart_control_ready(data: dict[str, Any]) -> bool | None:
@@ -122,9 +126,9 @@ BINARY_SENSOR_DESCRIPTIONS: tuple[EonNextEVBinarySensorDescription, ...] = (
         key="device_live",
         name="Smart Charge Device Active",
         device_class=BinarySensorDeviceClass.CONNECTIVITY,
-        # True when Kraken reports the device as Live
+        # True when Kraken reports the device as Live; off if it gives no status
         value_fn=lambda d: (
-            (d.get("registeredKrakenflexDevice") or {}).get("status", "").upper()
+            ((d.get("registeredKrakenflexDevice") or {}).get("status") or "").upper()
             == "LIVE"
         ),
     ),
@@ -133,11 +137,11 @@ BINARY_SENSOR_DESCRIPTIONS: tuple[EonNextEVBinarySensorDescription, ...] = (
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: EonNextConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up E.ON Next EV and energy binary sensor entities."""
-    data: EonNextData = hass.data[DOMAIN][entry.entry_id]
+    data: EonNextData = entry.runtime_data
     entities: list[BinarySensorEntity] = []
     if data.ev.has_ev:
         entities += [
@@ -154,6 +158,10 @@ async def async_setup_entry(
         # with a single rate would leave both unknown for good
         entities.append(EonNextOffPeakBinarySensor(data.tariffs))
         entities.append(EonNextCheapRateBinarySensor(data.tariffs, data.ev))
+    if data.meter_info is not None and "electricity" in meter_fuels(
+        data.meter_info, data.consumption.fuels
+    ):
+        entities.append(EonNextConsumerAccessDeviceBinarySensor(data.meter_info))
     entities += [
         EonNextReadingsStaleBinarySensor(data.consumption, fuel)
         for fuel in data.consumption.fuels
@@ -208,6 +216,7 @@ class EonNextVehicleLinkProblemBinarySensor(
     _attr_has_entity_name = True
     _attr_name = "Vehicle Link Problem"
     _attr_device_class = BinarySensorDeviceClass.PROBLEM
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
 
     def __init__(self, coordinator: EonNextEVCoordinator) -> None:
         """Initialise the binary sensor."""
@@ -340,6 +349,7 @@ class EonNextPlanLateBinarySensor(
     _attr_has_entity_name = True
     _attr_name = "Smart Charge Plan Late"
     _attr_device_class = BinarySensorDeviceClass.PROBLEM
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
 
     def __init__(self, coordinator: EonNextEVCoordinator) -> None:
         """Initialise the binary sensor."""
@@ -410,6 +420,7 @@ class EonNextNoPlanBinarySensor(
     _attr_has_entity_name = True
     _attr_name = "Smart Charge No Plan"
     _attr_device_class = BinarySensorDeviceClass.PROBLEM
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
 
     def __init__(self, coordinator: EonNextEVCoordinator) -> None:
         """Initialise the binary sensor."""
@@ -544,7 +555,7 @@ class EonNextOffPeakBinarySensor(EonNextTariffEntity, BinarySensorEntity):
     def __init__(self, coordinator: EonNextTariffCoordinator) -> None:
         """Initialise the binary sensor."""
         super().__init__(coordinator, "electricity", "off_peak")
-        self._attr_name = "Electricity Off-Peak"
+        self._attr_name = "Off-Peak"
 
     @property
     def is_on(self) -> bool | None:
@@ -570,7 +581,7 @@ class EonNextCheapRateBinarySensor(EonNextCheapRateEntity, BinarySensorEntity):
     ) -> None:
         """Initialise the binary sensor."""
         super().__init__(coordinator, ev, "cheap_rate")
-        self._attr_name = "Electricity Cheap Rate"
+        self._attr_name = "Cheap Rate"
 
     @property
     def is_on(self) -> bool | None:
@@ -586,6 +597,40 @@ class EonNextCheapRateBinarySensor(EonNextCheapRateEntity, BinarySensorEntity):
         return {"reason": self.cheap_reason()}
 
 
+class EonNextConsumerAccessDeviceBinarySensor(EonNextMeterEntity, BinarySensorEntity):
+    """On when a consumer access device (CAD) is paired with the smart meter.
+
+    A CAD (e.g. a Glow or Hildebrand display, or E.ON's own) is the only way to
+    get live readings; E.ON Next's API itself is 1 to 2 days behind.
+    """
+
+    _attr_icon = "mdi:access-point"
+    _attr_name = "Consumer Access Device"
+
+    def __init__(self, coordinator: EonNextMeterInfoCoordinator) -> None:
+        """Initialise the binary sensor on the electricity meter."""
+        super().__init__(coordinator, "electricity", "consumer_access_device")
+
+    @property
+    def is_on(self) -> bool | None:
+        """Return True if a CAD is on the meter's home area network."""
+        if not self.coordinator.data:
+            return None
+        return self.coordinator.data.consumer_access_device is not None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        """The paired device's make and model."""
+        cad = (
+            self.coordinator.data.consumer_access_device
+            if self.coordinator.data
+            else None
+        )
+        if cad is None:
+            return None
+        return {"manufacturer": cad.manufacturer, "model": cad.model}
+
+
 class EonNextReadingsStaleBinarySensor(
     CoordinatorEntity[EonNextConsumptionCoordinator], BinarySensorEntity
 ):
@@ -598,7 +643,7 @@ class EonNextReadingsStaleBinarySensor(
 
     It stays available while imports fail, since that is when it matters,
     and switches on at the exact moment the latest reading becomes too old
-    rather than waiting for the next daily import.
+    rather than waiting for the next import.
     """
 
     _attr_attribution = ATTRIBUTION
@@ -610,9 +655,9 @@ class EonNextReadingsStaleBinarySensor(
         """Initialise the binary sensor."""
         super().__init__(coordinator)
         self.fuel = fuel
-        self._attr_name = f"{fuel.capitalize()} Readings Stale"
+        self._attr_name = "Readings Stale"
         self._attr_unique_id = f"{coordinator.account_number}_{fuel}_readings_stale"
-        self._attr_device_info = coordinator.device_info
+        self._attr_device_info = coordinator.meter_device_info(fuel)
         self._unsub_stale: CALLBACK_TYPE | None = None
 
     def _readings_up_to(self) -> datetime | None:

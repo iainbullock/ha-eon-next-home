@@ -16,12 +16,13 @@ from custom_components.eon_next_home.switch import (
 )
 
 
-def _switch(device_id="DEV1", dispatches=()):
+def _switch(device_id="DEV1", dispatches=(), linked="DEV1"):
     coordinator = SimpleNamespace(
         data={"plannedDispatches": list(dispatches)},
         account_number="A-1",
         device_info={},
         device_id=device_id,
+        async_linked_vehicle_id=AsyncMock(return_value=linked),
         async_graphql_mutation=AsyncMock(),
         async_request_refresh=AsyncMock(),
         async_add_listener=lambda *a, **k: lambda: None,
@@ -76,9 +77,39 @@ async def test_cancel_failure_names_the_cancel() -> None:
     assert switch.is_on is True
 
 
-async def test_refuses_without_a_device_id() -> None:
-    switch, coord = _switch(device_id=None)
-    with pytest.raises(HomeAssistantError, match="device ID"):
+async def test_goes_to_the_car_linked_now_not_the_polled_one() -> None:
+    # The last poll saw DEV1; E.ON has since been switched to DEV2
+    switch, coord = _switch(device_id="DEV1", linked="DEV2")
+    await switch.async_turn_on()
+    coord.async_graphql_mutation.assert_awaited_once_with(
+        MUTATION_BOOST_CHARGE, {"deviceId": "DEV2", "action": "BOOST"}
+    )
+
+
+async def test_refuses_with_no_car_linked() -> None:
+    switch, coord = _switch(linked=None)
+    with pytest.raises(
+        HomeAssistantError,
+        match="^Can't start the boost charge: E.ON Next has no car linked$",
+    ):
         await switch.async_turn_on()
     coord.async_graphql_mutation.assert_not_awaited()
+    assert switch.is_on is False
+    assert switch.assumed_state is False
+
+
+@pytest.mark.parametrize(
+    "error",
+    [UpdateFailed("nope"), aiohttp.ClientConnectionError("nope"), TimeoutError()],
+)
+async def test_refuses_when_the_linked_car_cant_be_read(error) -> None:
+    switch, coord = _switch(dispatches=[{"meta": {"source": "bump-charge"}}])
+    coord.async_linked_vehicle_id.side_effect = error
+    with pytest.raises(
+        HomeAssistantError,
+        match="^Couldn't cancel the boost charge: couldn't check which car",
+    ):
+        await switch.async_turn_off()
+    coord.async_graphql_mutation.assert_not_awaited()
+    assert switch.is_on is True
     assert switch.assumed_state is False

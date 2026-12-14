@@ -39,28 +39,41 @@ from .const import (
     CONF_BACKFILL_PROGRESS,
     CONF_STATISTICS_VERSION,
     CONSUMPTION_BACKFILL_DAYS,
+    CONSUMPTION_CHECK_INTERVAL,
+    CONSUMPTION_DUE_TOLERANCE,
     CONSUMPTION_OVERLAP_DAYS,
+    CONSUMPTION_READINGS_DUE_HOURS,
     CONSUMPTION_RETRY_INTERVAL,
-    CONSUMPTION_SCAN_INTERVAL,
+    CONSUMPTION_RIDE_OUT_INTERVAL,
+    CONSUMPTION_STALE_CHECK_INTERVAL,
     DOMAIN,
     GATEWAY_TIMEOUT_STATUSES,
     ISSUE_TARIFF_ENDING,
     MEASUREMENT_FILTERS,
     MEASUREMENTS_CHUNK_DAYS,
+    MEASUREMENTS_MAX_PAGES,
     MEASUREMENTS_MIN_SPLIT_HOURS,
     MEASUREMENTS_PAGE_SIZE,
     MEASUREMENTS_PROBE_DAYS,
     QUERY_MEASUREMENTS,
     QUERY_TARIFFS,
+    READINGS_STALE_HOURS,
     STATISTICS_VERSION,
     TARIFF_ENDING_WARNING_DAYS,
     TARIFF_SCAN_INTERVAL,
 )
-from .coordinator import RATE_LIMIT_ERROR, EonNextEVCoordinator, RidesOutBlips
+from .coordinator import (
+    RATE_LIMIT_ERROR,
+    EonNextEVCoordinator,
+    GraphQLError,
+    RidesOutBlips,
+    TokenRefreshError,
+)
 
 if TYPE_CHECKING:
     from .account import EonNextAccountCoordinator
     from .history import EonNextChargingHistoryCoordinator
+    from .meter_info import EonNextMeterInfoCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -70,15 +83,25 @@ CURRENCY = "GBP"
 
 @dataclass
 class EonNextData:
-    """Everything a config entry owns, stored in hass.data."""
+    """Everything a config entry owns, stored in entry.runtime_data."""
 
     ev: EonNextEVCoordinator
     tariffs: EonNextTariffCoordinator
     consumption: EonNextConsumptionCoordinator
     # Charging sessions and completed slots (history.py)
     history: EonNextChargingHistoryCoordinator | None = None
+    # Smart meter make, model and firmware (meter_info.py)
+    meter_info: EonNextMeterInfoCoordinator | None = None
     # Balance and payments (account.py)
     account: EonNextAccountCoordinator | None = None
+
+
+type EonNextConfigEntry = ConfigEntry[EonNextData]
+
+
+def meter_identifier(account_number: str, fuel: str) -> tuple[str, str]:
+    """Device registry identifier for a fuel's meter."""
+    return (DOMAIN, f"{account_number}_{fuel}_meter")
 
 
 # ── Tariffs ────────────────────────────────────────────────────────────────────
@@ -248,17 +271,32 @@ class EonNextTariffCoordinator(
         self._ev = ev
         self.account_number = ev.account_number
         self.property_ids: list[str] = []
+        # Set once the meter details coordinator exists, so devices start with
+        # their make, model and firmware
+        self.meter_info: EonNextMeterInfoCoordinator | None = None
 
     @property
     def device_info(self) -> DeviceInfo:
-        """Return DeviceInfo for the energy supply (separate from the EV device)."""
+        """DeviceInfo for the account (balance and payments)."""
         return DeviceInfo(
             identifiers={(DOMAIN, f"{self.account_number}_energy")},
             name="E.ON Next Energy",
             manufacturer="E.ON Next",
-            model="Smart meter",
+            model="Account",
             entry_type=DeviceEntryType.SERVICE,
             configuration_url="https://home.eonnext.com",
+        )
+
+    def meter_device_info(self, fuel: str) -> DeviceInfo:
+        """DeviceInfo for a fuel's meter, which holds that fuel's tariff and readings."""
+        # Only details E.ON reported, so a missing one never blanks the device.
+        # Built in one call: newer Home Assistant makes DeviceInfo a dataclass.
+        details = self.meter_info.device_details(fuel) if self.meter_info else {}
+        return DeviceInfo(
+            identifiers={meter_identifier(self.account_number, fuel)},
+            name=f"E.ON Next {fuel.capitalize()} Meter",
+            configuration_url="https://home.eonnext.com",
+            **{k: v for k, v in details.items() if v is not None},
         )
 
     async def _async_update_data(self) -> dict[str, FuelTariff | None]:
@@ -406,10 +444,17 @@ class DayTotal:
         return dt_util.as_utc(dt_util.start_of_local_day(self.day + timedelta(days=1)))
 
     def is_complete_for(self, property_id: str) -> bool:
-        """Whether one property's readings cover the whole day."""
-        periods = self.periods.get(property_id, set())
-        covered = sum((end - start for start, end in periods), timedelta())
-        return covered >= self.end - self.start
+        """Whether one property's readings cover the whole day, with no gap.
+
+        Periods are joined up rather than added, so two that overlap can't make
+        up for a missing half-hour elsewhere in the day.
+        """
+        reached = self.start
+        for start, end in sorted(self.periods.get(property_id, set())):
+            if start > reached:
+                return False
+            reached = max(reached, end)
+        return reached >= self.end
 
 
 def _tally_days(days: dict[date, DayTotal], readings: list[Reading]) -> None:
@@ -461,10 +506,38 @@ def _whole_hours(span: timedelta) -> int:
     return int(span.total_seconds() // 3600)  # pragma: no mutate: same for x > 0
 
 
+class PagingError(UpdateFailed):
+    """E.ON's pages for a readings query never came to an end."""
+
+
+def _only_this_fuel(err: UpdateFailed) -> bool:
+    """Whether a failed fuel import leaves the other fuel worth trying.
+
+    Only when E.ON answered this fuel's query with an error of its own, or its
+    paging went wrong. Anything else (no connection, a timeout, an HTTP error,
+    no token, a CDN pause, rate limiting) would only fail again for the next
+    fuel, and cost more requests doing so.
+    """
+    return isinstance(err, (GraphQLError, PagingError)) and RATE_LIMIT_ERROR not in str(
+        err
+    )
+
+
 def _is_gateway_timeout(err: UpdateFailed) -> bool:
-    """Whether a failed query was E.ON's gateway timing out (502/503/504)."""
+    """Whether a failed query was too slow: E.ON's gateway (502/503/504) or ours.
+
+    The request timeout (auth.REQUEST_TIMEOUT) can run out before E.ON's
+    gateway gives up, and either way a smaller range is the answer. Not when
+    the query may never have been sent, so a smaller one can't help: getting a
+    token failed, or the connection couldn't be made in time.
+    """
+    if isinstance(err, TokenRefreshError):
+        return False
     cause = err.__cause__
     return (
+        isinstance(cause, TimeoutError)
+        and not isinstance(cause, aiohttp.ConnectionTimeoutError)
+    ) or (
         isinstance(cause, aiohttp.ClientResponseError)
         and cause.status in GATEWAY_TIMEOUT_STATUSES
     )
@@ -493,7 +566,7 @@ class EonNextConsumptionCoordinator(
             hass,
             _LOGGER,
             name=f"{DOMAIN}_consumption",
-            update_interval=timedelta(minutes=CONSUMPTION_SCAN_INTERVAL),
+            update_interval=timedelta(minutes=CONSUMPTION_CHECK_INTERVAL),
         )
         self._entry = entry
         self._ev = ev
@@ -506,11 +579,17 @@ class EonNextConsumptionCoordinator(
         # (which keeps last_update_success true): the Readings Stale sensors
         # report it as last_import_succeeded
         self.import_failed = False
+        # When each fuel was last imported since HA started, so a check for
+        # one fuel's readings doesn't fetch the other's again
+        self._last_import: dict[str, datetime] = {}
+        # How far each fuel's readings went at its last successful import. A
+        # failed run doesn't update self.data, so this keeps a fuel imported
+        # alongside one that failed from being fetched again at the retry
+        self._imported_to: dict[str, datetime | None] = {}
 
-    @property
-    def device_info(self) -> DeviceInfo:
-        """Readings belong to the same energy device as the tariffs."""
-        return self._tariffs.device_info
+    def meter_device_info(self, fuel: str) -> DeviceInfo:
+        """Readings belong to the fuel's meter device, like its tariff."""
+        return self._tariffs.meter_device_info(fuel)
 
     @property
     def fuels(self) -> list[str]:
@@ -522,24 +601,49 @@ class EonNextConsumptionCoordinator(
         async with self._import_lock:
             # Imports from an older version may have gaps, so start them again
             full = self._entry.data.get(CONF_STATISTICS_VERSION, 1) < STATISTICS_VERSION
-            latest: dict[str, datetime | None] = {}
-            try:
-                for fuel in self.fuels:
+            previous = {**(self.data or {}), **self._imported_to}
+            now = dt_util.utcnow()
+            # Only the fuels whose readings are due; all of them on the first
+            # import, a full one, or a refresh asked for when none is due
+            due = [
+                fuel
+                for fuel in self.fuels
+                if full
+                or self._due_at(fuel, previous.get(fuel), now)
+                <= now + timedelta(minutes=CONSUMPTION_DUE_TOLERANCE)
+            ] or self.fuels
+            latest = {fuel: previous.get(fuel) for fuel in self.fuels}
+            failed: UpdateFailed | None = None
+            for fuel in due:
+                try:
                     latest[fuel] = await self._async_import_fuel(fuel, full)
-            except UpdateFailed as err:
+                    self._last_import[fuel] = dt_util.utcnow()
+                    self._imported_to[fuel] = latest[fuel]
+                except UpdateFailed as err:
+                    if not _only_this_fuel(err):
+                        # What stops the run decides how it's retried (a rate
+                        # limit is ridden out), whatever failed before it
+                        failed = err
+                        break
+                    failed = failed or err
+                    _LOGGER.debug(
+                        "E.ON Next refused the %s readings; importing the rest: %s",
+                        fuel,
+                        err,
+                    )
+            if failed is not None:
                 # Progress is saved a week at a time, so an hour from now the
-                # import carries on from where it stopped rather than waiting
-                # a full day to try again
+                # import carries on from where it stopped
                 self.update_interval = timedelta(minutes=CONSUMPTION_RETRY_INTERVAL)
                 self.import_failed = True
                 kept = self._ride_out(
-                    err,
+                    failed,
                     (RATE_LIMIT_ERROR,),
-                    timedelta(minutes=CONSUMPTION_SCAN_INTERVAL),
+                    timedelta(minutes=CONSUMPTION_RIDE_OUT_INTERVAL),
                 )
                 # A fuel imported before the rate limit shows its new readings
                 return {**kept, **latest}
-            self.update_interval = timedelta(minutes=CONSUMPTION_SCAN_INTERVAL)
+            self.update_interval = self._next_check(latest)
             self.import_failed = False
             self._note_good_poll()
             if full:
@@ -547,6 +651,42 @@ class EonNextConsumptionCoordinator(
                 data.pop(CONF_BACKFILL_PROGRESS, None)
                 self.hass.config_entries.async_update_entry(self._entry, data=data)
             return latest
+
+    def _due_at(self, fuel: str, up_to: datetime | None, now: datetime) -> datetime:
+        """When `fuel` should next be imported, given how far its readings go.
+
+        Its next day of readings is due CONSUMPTION_READINGS_DUE_HOURS after
+        the day "readings up to" falls in ends, so if only part of a day has
+        arrived, the rest is due on the same footing. Once due, it's checked
+        for every CONSUMPTION_CHECK_INTERVAL until it arrives; if its readings
+        are stale or it has none yet, every CONSUMPTION_STALE_CHECK_INTERVAL.
+        A fuel not imported since HA started is due now.
+        """
+        last = self._last_import.get(fuel)
+        if last is None:
+            return now
+        if up_to is None or up_to < now - timedelta(hours=READINGS_STALE_HOURS):
+            return last + timedelta(minutes=CONSUMPTION_STALE_CHECK_INTERVAL)
+        # The end of the day up_to falls in: the next local midnight, in Home
+        # Assistant's time zone like the Previous Day sensors, so a part-day
+        # import waits only for the rest of that day, and the days the clocks
+        # change come out right
+        day_end = dt_util.start_of_local_day(
+            dt_util.as_local(up_to).date() + timedelta(days=1)
+        )
+        next_day = day_end + timedelta(hours=CONSUMPTION_READINGS_DUE_HOURS)
+        if last < next_day:
+            return next_day
+        # Already checked since they were due: again in a while
+        return last + timedelta(minutes=CONSUMPTION_CHECK_INTERVAL)
+
+    def _next_check(self, latest: dict[str, datetime | None]) -> timedelta:
+        """How long until the next import: until the first fuel is due."""
+        now = dt_util.utcnow()
+        due = [self._due_at(fuel, latest.get(fuel), now) for fuel in self.fuels]
+        if not due:
+            return timedelta(minutes=CONSUMPTION_STALE_CHECK_INTERVAL)
+        return min(due) - now
 
     def _save_backfill_progress(self, fuel: str, done_until: datetime) -> None:
         """Record that a full re-import of `fuel` is written up to `done_until`."""
@@ -817,7 +957,7 @@ class EonNextConsumptionCoordinator(
         below that the error is raised and the import tries again later.
         """
         try:
-            return await self._async_query_measurements(
+            readings = await self._async_query_measurements(
                 property_id, fuel, start, end, limit
             )
         except UpdateFailed as err:
@@ -841,6 +981,21 @@ class EonNextConsumptionCoordinator(
             return first_half + await self._async_query_split_on_timeout(
                 property_id, fuel, middle, end, limit
             )
+        # Only the half-hours that start in this range: one E.ON also sends from
+        # either side of it belongs to the neighbouring range, so it would
+        # otherwise be counted twice where two ranges meet (window, day or split
+        # boundaries). Readings carry no meter, so this is how a repeat is told
+        # apart from a second meter's reading for the same half-hour
+        kept = [r for r in readings if start <= r.start < end]
+        if len(kept) < len(readings):
+            _LOGGER.debug(
+                "Left out %d %s readings from outside %s to %s",
+                len(readings) - len(kept),
+                fuel,
+                start,
+                end,
+            )
+        return kept
 
     async def _async_query_measurements(
         self, property_id: str, fuel: str, start: datetime, end: datetime, limit: int
@@ -848,7 +1003,8 @@ class EonNextConsumptionCoordinator(
         """Return up to `limit` readings per page, following pages until done."""
         readings: list[Reading] = []
         after: str | None = None
-        while True:
+        cursors: set[str] = set()
+        for _ in range(MEASUREMENTS_MAX_PAGES):
             data = await self._ev.async_graphql_query(
                 QUERY_MEASUREMENTS,
                 {
@@ -868,3 +1024,14 @@ class EonNextConsumptionCoordinator(
             if limit == 1 or not page.get("hasNextPage") or not page.get("endCursor"):
                 return readings
             after = page["endCursor"]
+            # A cursor seen before would only fetch the same pages round again
+            if after in cursors:
+                raise PagingError(
+                    f"E.ON Next's {fuel} readings for {start} to {end} kept "
+                    f"returning to the same page"
+                )
+            cursors.add(after)
+        raise PagingError(
+            f"E.ON Next's {fuel} readings for {start} to {end} ran past "
+            f"{MEASUREMENTS_MAX_PAGES} pages"
+        )

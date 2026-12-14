@@ -1,4 +1,4 @@
-"""Tests for Electricity Cheap Rate and Electricity Effective Rate.
+"""Tests for the electricity meter's Cheap Rate and Effective Rate.
 
 On Next Drive Smart, E.ON bills the whole home at the off-peak rate in the
 overnight window and while one of its smart-charging slots is running (boost
@@ -60,12 +60,13 @@ def _coordinators(tariff, slots=()):
     tariffs = SimpleNamespace(
         data={"electricity": tariff},
         account_number="A-1",
-        device_info=DEVICE,
+        meter_device_info=lambda fuel: DEVICE,
         last_update_success=True,
         async_add_listener=lambda *a, **k: lambda: None,
     )
     ev = SimpleNamespace(
         data={"plannedDispatches": list(slots)},
+        last_update_success=True,
         async_add_listener=lambda cb, *a: (
             listeners.append(cb) or (lambda: listeners.remove(cb))
         ),
@@ -167,9 +168,9 @@ def test_identity() -> None:
     cheap = bs.EonNextCheapRateBinarySensor(tariffs, ev)
     effective = sn.EonNextEffectiveRateSensor(tariffs, ev)
     assert cheap.unique_id == "A-1_electricity_cheap_rate"
-    assert cheap.name == "Electricity Cheap Rate"
+    assert cheap.name == "Cheap Rate"
     assert effective.unique_id == "A-1_electricity_effective_rate"
-    assert effective.name == "Electricity Effective Rate"
+    assert effective.name == "Effective Rate"
     assert effective.native_unit_of_measurement == "GBP/kWh"
     assert cheap.device_info is DEVICE and effective.device_info is DEVICE
 
@@ -200,6 +201,23 @@ def test_without_an_off_peak_rate_or_a_tariff() -> None:
         assert cheap.is_on is None
         assert effective.native_value is None
         assert effective.extra_state_attributes == {"reason": None}
+
+
+def test_a_plan_that_cant_be_read_doesnt_make_it_cheap() -> None:
+    # The EV updates are failing (beyond the blips they ride out): the last plan
+    # read may have changed since, so only the tariff's own hours count
+    tariffs, ev = _coordinators(_tariff(), [DAYTIME_SLOT])
+    ev.last_update_success = False
+    cheap = bs.EonNextCheapRateBinarySensor(tariffs, ev)
+    effective = sn.EonNextEffectiveRateSensor(tariffs, ev)
+    with _at(NOW):
+        assert cheap.is_on is False
+        assert cheap.extra_state_attributes == {"reason": None}
+        assert effective.native_value == PEAK
+    # The overnight window doesn't depend on the plan
+    with _at(datetime(2026, 12, 5, 2, 0, tzinfo=UTC)):
+        assert cheap.is_on is True
+        assert cheap.extra_state_attributes == {"reason": "off_peak"}
 
 
 def test_no_ev_data_means_no_slots() -> None:
@@ -260,17 +278,21 @@ def _setup_data(tariff):
     """hass.data for an account with no EV and only the given electricity tariff."""
     return SimpleNamespace(
         ev=SimpleNamespace(
-            has_ev=False, data=None, async_add_listener=lambda *a, **k: lambda: None
+            has_ev=False,
+            data=None,
+            last_update_success=True,
+            async_add_listener=lambda *a, **k: lambda: None,
         ),
         tariffs=SimpleNamespace(
             data={"electricity": tariff} if tariff else {},
             account_number="A-1",
-            device_info=DEVICE,
+            meter_device_info=lambda fuel: DEVICE,
             last_update_success=True,
             async_add_listener=lambda *a, **k: lambda: None,
         ),
         consumption=SimpleNamespace(fuels=[]),
         history=None,
+        meter_info=None,
         account=None,
     )
 
@@ -309,11 +331,8 @@ def _setup_data(tariff):
 async def test_the_new_entities_need_an_off_peak_rate(
     hass, tariff, off_peak, cheap
 ) -> None:
-    from custom_components.eon_next_home.const import DOMAIN
-
-    entry = SimpleNamespace(entry_id="E1")
     data = _setup_data(tariff)
-    hass.data.setdefault(DOMAIN, {})["E1"] = data
+    entry = SimpleNamespace(entry_id="E1", runtime_data=data)
     added = []
     await bs.async_setup_entry(hass, entry, added.extend)
     await sn.async_setup_entry(hass, entry, added.extend)

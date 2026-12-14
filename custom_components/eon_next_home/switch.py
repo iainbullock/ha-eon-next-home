@@ -6,14 +6,14 @@ import logging
 
 import aiohttp
 from homeassistant.components.switch import SwitchDeviceClass, SwitchEntity
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import ATTRIBUTION, DOMAIN
+from .const import ATTRIBUTION
 from .coordinator import EonNextEVCoordinator, _ev_device
+from .energy import EonNextConfigEntry
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -40,11 +40,11 @@ mutation BoostCharge($deviceId: String!, $action: UpdateBoostChargeAction!) {
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: EonNextConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up E.ON Next EV switch entities."""
-    coordinator: EonNextEVCoordinator = hass.data[DOMAIN][entry.entry_id].ev
+    coordinator: EonNextEVCoordinator = entry.runtime_data.ev
     if coordinator.has_ev:
         async_add_entities(
             [
@@ -129,12 +129,13 @@ class EonNextEVBoostChargeSwitch(CoordinatorEntity[EonNextEVCoordinator], Switch
         # Raise rather than log, so the UI and any automation calling the
         # service see that E.ON didn't take the change
         verb = "start" if action == "BOOST" else "cancel"
-        device_id = self.coordinator.device_id
-        if not device_id:
-            self._rollback()
-            raise HomeAssistantError(
-                f"Can't {verb} the boost charge: the EV's device ID isn't known yet"
+        try:
+            device_id = await _linked_device_id(
+                self.coordinator, f"{verb} the boost charge"
             )
+        except HomeAssistantError:
+            self._rollback()
+            raise
         try:
             await self.coordinator.async_graphql_mutation(
                 MUTATION_BOOST_CHARGE,
@@ -207,11 +208,7 @@ class EonNextEVSmartControlSwitch(
         # Raise rather than log, so the UI and any automation calling the
         # service see that E.ON didn't take the change
         verb = "resume" if on else "suspend"
-        device_id = self.coordinator.ev_device_id or self.coordinator.device_id
-        if not device_id:
-            raise HomeAssistantError(
-                f"Can't {verb} smart charging: the EV's device ID isn't known yet"
-            )
+        device_id = await _linked_device_id(self.coordinator, f"{verb} smart charging")
         self._optimistic_on = on
         self.async_write_ha_state()
         try:
@@ -226,3 +223,21 @@ class EonNextEVSmartControlSwitch(
                 f"Couldn't {verb} E.ON smart charging: {err}"
             ) from err
         await self.coordinator.async_request_refresh()
+
+
+async def _linked_device_id(coordinator: EonNextEVCoordinator, what: str) -> str:
+    """The car E.ON reports as linked right now, read fresh rather than polled.
+
+    With two cars on one account, the car seen at the last poll may not be the
+    one linked now, and a command sent to it would act on the other car. what
+    completes the error messages, e.g. "suspend smart charging".
+    """
+    try:
+        device_id = await coordinator.async_linked_vehicle_id()
+    except (HomeAssistantError, aiohttp.ClientError, TimeoutError) as err:
+        raise HomeAssistantError(
+            f"Couldn't {what}: couldn't check which car E.ON Next is linked to: {err}"
+        ) from err
+    if not device_id:
+        raise HomeAssistantError(f"Can't {what}: E.ON Next has no car linked")
+    return device_id
