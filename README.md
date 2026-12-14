@@ -16,11 +16,13 @@
 
 ## iainbullock fork
 
-This repository is a fork of [Callum Everatt's E.ON Next Home integration](https://github.com/callumeveratt/ha-eon-next-home). The original author and contributors retain credit for the integration. This testing build brings in upstream **v1.8.0** and carries the fork's selectable half-hour interval store. It is a fork-only feature; no upstream pull request is planned.
+This repository is a fork of [Callum Everatt's E.ON Next Home integration](https://github.com/callumeveratt/ha-eon-next-home). The original author and contributors retain credit for the integration. Testing release **1.8.0.post1** brings in upstream **v1.8.0** and carries the fork's selectable half-hour interval store. It is a fork-only feature; no upstream pull request is planned.
 
 The fork-specific implementation and tests in earlier releases were developed primarily with OpenAI Codex under the maintainer's direction. The maintainer specified the required behaviour and reviewed the approach and automated test results, but has not independently reviewed every implementation detail.
 
 See [the fork repository](https://github.com/iainbullock/ha-eon-next-home) for releases and installation guidance. Do not install the original and fork packages together; both use the `eon_next_home` integration domain.
+
+Read the release-specific [installation and rollback instructions](docs/fork-installation.md) before updating. The [half-hour data guide](docs/half-hour-import.md) documents the interval store and date query.
 
 ---
 
