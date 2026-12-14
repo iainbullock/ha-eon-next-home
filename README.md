@@ -14,6 +14,16 @@
 
 ---
 
+## iainbullock fork
+
+This repository is a fork of [Callum Everatt's E.ON Next Home integration](https://github.com/callumeveratt/ha-eon-next-home). The original author and contributors retain credit for the integration. This testing build brings in upstream **v1.8.0** and carries the fork's selectable half-hour interval store. It is a fork-only feature; no upstream pull request is planned.
+
+The fork-specific implementation and tests in earlier releases were developed primarily with OpenAI Codex under the maintainer's direction. The maintainer specified the required behaviour and reviewed the approach and automated test results, but has not independently reviewed every implementation detail.
+
+See [the fork repository](https://github.com/iainbullock/ha-eon-next-home) for releases and installation guidance. Do not install the original and fork packages together; both use the `eon_next_home` integration domain.
+
+---
+
 > [!WARNING]
 > This integration uses the **private E.ON Next / Kraken API**, reverse-engineered from the E.ON Next Home mobile app. It is not officially supported or endorsed by E.ON Next. It may break without warning if E.ON Next updates their app or API.
 
@@ -27,6 +37,10 @@
 ### ⚡ Energy dashboard
 
 If you have a smart meter, the integration imports your half-hourly electricity and gas usage, and what E.ON Next charged for it, into Home Assistant's long-term statistics. No extra hardware is needed.
+
+The **Consumption storage mode** integration option controls how readings are kept. **Hourly only** is the default for existing installations and keeps the upstream recorder behaviour. **Half-hour only** stores raw supplier intervals in a separate local database and disables the integration's hourly statistics writes. **Both** stores intervals and writes hourly statistics. The interval database is isolated by config entry and account; changing accounts starts a separate store. An existing unkeyed interval database is retained but is not reused after upgrading, so the new account-scoped store is populated by a fresh import.
+
+The local `eon_next_home/electricity_intervals` WebSocket query supplies date-selected electricity intervals, including UTC and local start/end, kWh, supplier cost, cost-pending status and effective p/kWh. E.ON's tariff query does not identify which account properties had an active electricity agreement on a historical date, so account-wide daily completeness cannot be certified. The query reports that coverage as unknown; the history card presents interval totals as observed data and shows missing slots within properties that have stored readings.
 
 E.ON Next only receives meter readings once a day, so the data is **1–2 days behind**. That's why it's imported as statistics against the half-hour it belongs to, rather than as a live sensor. On first setup it backfills everything back to when your E.ON Next supply started, which can take a minute. If that first import is interrupted, the next run carries on where it stopped. After that it imports each day's readings soon after E.ON publishes them: a day's readings aren't looked for until 12 hours after it ends, then are checked for every 2 hours until they arrive (every 6 hours while a fuel's readings are stale), and it goes quiet until the next day's are due. Each fuel is checked on its own, so while gas is still to come, electricity isn't fetched again, and if E.ON refuses one fuel's readings the other is still imported. Each query only keeps the half-hours that start within it, so one E.ON also sends from either side isn't counted twice where two queries meet (readings from two meters on one property are both counted). Entering a new API key (re-authenticating) carries on from where the import had got to. Each Home Assistant start also runs an import, and every import re-fetches the last 3 days so late or corrected readings are picked up.
 

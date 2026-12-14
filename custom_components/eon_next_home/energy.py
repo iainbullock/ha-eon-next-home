@@ -634,16 +634,24 @@ class EonNextConsumptionCoordinator(
     async def _async_update_data(self) -> dict[str, datetime | None]:
         """Import any new readings for each fuel."""
         async with self._import_lock:
-            # Imports from an older version may have gaps, so start them again
+            # Imports from an older version may have gaps, so start them again.
+            # Half-hour-only mode has no recorder migration marker; each fuel's
+            # own store completion flag is its durable full-import marker.
             full = self._entry.data.get(CONF_STATISTICS_VERSION, 1) < STATISTICS_VERSION
             previous = {**(self.data or {}), **self._imported_to}
             now = dt_util.utcnow()
+            full_by_fuel = {}
+            for fuel in self.fuels:
+                full_by_fuel[fuel] = full
+                if self.intervals is not None and not self.hourly_statistics:
+                    status = await self.intervals.async_status(fuel)
+                    full_by_fuel[fuel] = not bool(status.get("complete"))
             # Only the fuels whose readings are due; all of them on the first
             # import, a full one, or a refresh asked for when none is due
             due = [
                 fuel
                 for fuel in self.fuels
-                if full
+                if full_by_fuel[fuel]
                 or self._due_at(fuel, previous.get(fuel), now)
                 <= now + timedelta(minutes=CONSUMPTION_DUE_TOLERANCE)
             ] or self.fuels
@@ -651,16 +659,16 @@ class EonNextConsumptionCoordinator(
             failed: UpdateFailed | None = None
             for fuel in due:
                 try:
-                    latest[fuel] = await self._async_import_fuel(fuel, full)
+                    latest[fuel] = await self._async_import_fuel(
+                        fuel, full_by_fuel[fuel]
+                    )
                     self._last_import[fuel] = dt_util.utcnow()
                     self._imported_to[fuel] = latest[fuel]
                 except (OSError, sqlite3.Error) as err:
                     # Local persistence errors must never look like a successful
                     # rate-limited poll; keep repair cursors pending for retry.
                     self.import_failed = True
-                    self.update_interval = timedelta(
-                        minutes=CONSUMPTION_RETRY_INTERVAL
-                    )
+                    self.update_interval = timedelta(minutes=CONSUMPTION_RETRY_INTERVAL)
                     raise UpdateFailed("Unable to persist supplier intervals") from err
                 except UpdateFailed as err:
                     if not _only_this_fuel(err):

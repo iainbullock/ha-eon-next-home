@@ -147,16 +147,14 @@ class IntervalStore:
             )
         return rows
 
-    async def async_query_day(self, day, expected_properties=None):
+    async def async_query_day(self, day):
         start = dt_util.as_utc(dt_util.start_of_local_day(day))
         end = dt_util.as_utc(dt_util.start_of_local_day(day + timedelta(days=1)))
         rows = await self.hass.async_add_executor_job(self._query, start, end)
         status = await self.async_status("electricity")
         # Explicit gaps: an empty response must never masquerade as zero usage.
         expected = int((end - start).total_seconds() / 1800)
-        properties = sorted(
-            set(expected_properties or ()) | {r["property_id"] for r in rows}
-        )
+        properties = sorted({r["property_id"] for r in rows})
         gaps = {}
         for prop in properties:
             starts = {r["start"] for r in rows if r["property_id"] == prop}
@@ -165,11 +163,22 @@ class IntervalStore:
                 for i in range(expected)
                 if (start + timedelta(minutes=30 * i)).isoformat() not in starts
             ]
-        usage_complete = bool(rows) and all(not missing for missing in gaps.values())
-        cost_complete = usage_complete and all(r["cost"] is not None for r in rows)
+        # The tariff API lists account properties separately from active
+        # electricity agreements and does not map agreements to properties or
+        # expose their validity windows. We can report gaps among observed
+        # properties, but cannot certify account-wide coverage for a date.
+        observed_usage_complete = bool(rows) and all(
+            not missing for missing in gaps.values()
+        )
+        observed_cost_complete = bool(rows) and all(r["cost"] is not None for r in rows)
+        usage_complete = None
+        cost_complete = None
         return {
             "usage_complete": usage_complete,
             "cost_complete": cost_complete,
+            "property_coverage_known": False,
+            "observed_usage_complete": observed_usage_complete,
+            "observed_cost_complete": observed_cost_complete,
             "date": day.isoformat(),
             "timezone": str(dt_util.DEFAULT_TIME_ZONE),
             "currency": "GBP",
@@ -183,7 +192,8 @@ class IntervalStore:
             "known_cost": sum(r["cost"] for r in rows if r["cost"] is not None)
             if rows
             else None,
-            "cost": sum(r["cost"] for r in rows)
+            "cost": None,
+            "observed_cost": sum(r["cost"] for r in rows)
             if rows and all(r["cost"] is not None for r in rows)
             else None,
             "pending_cost_count": sum(r["cost"] is None for r in rows),
@@ -204,11 +214,12 @@ def async_register_interval_query(hass):
     )
     @websocket_api.async_response
     async def query(hass, connection, msg):
-        data = hass.data.get(DOMAIN, {}).get(msg["config_entry_id"])
+        entry = hass.config_entries.async_get_entry(msg["config_entry_id"])
+        data = entry.runtime_data if entry is not None else None
         if data is None:
             connection.send_error(msg["id"], "not_found", "Account is not loaded")
             return
-        # A query must not silently opt an account into new storage behavior.
+        # A query must not silently opt an account into new storage behaviour.
         # Old files may exist after switching back; leave them untouched.
         if data.consumption.intervals is None:
             connection.send_error(
@@ -232,9 +243,7 @@ def async_register_interval_query(hass):
         try:
             if msg["refresh"]:
                 await data.consumption.async_reconcile_day(day)
-            result = await data.consumption.intervals.async_query_day(
-                day, data.tariffs.property_ids
-            )
+            result = await data.consumption.intervals.async_query_day(day)
         except (OSError, sqlite3.Error, UpdateFailed):
             connection.send_error(
                 msg["id"], "store_unavailable", "Interval store unavailable"

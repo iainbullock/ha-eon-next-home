@@ -17,7 +17,6 @@ from custom_components.eon_next_home.const import (
     CONF_INTERVAL_HOURLY_RECOVERY_VERSION,
     CONF_INTERVAL_RECOVERY_PROGRESS,
     CONF_INTERVAL_RECOVERY_VERSION,
-    DOMAIN,
     MAX_GAP_RECOVERY_QUERIES,
 )
 from custom_components.eon_next_home.energy import Reading, statistic_id
@@ -130,7 +129,7 @@ async def test_existing_history_is_repaired_once_and_totals_are_idempotent(
         old_import,
     ):
         entry = await _setup(hass, fake, {"consumption_storage": mode})
-    coord = hass.data[DOMAIN][entry.entry_id].consumption
+    coord = entry.runtime_data.consumption
     assert (
         len((await coord.intervals.async_query_day(date(2026, 10, 25)))["intervals"])
         == 49
@@ -181,9 +180,9 @@ async def test_existing_history_is_repaired_once_and_totals_are_idempotent(
         assert entry.data[CONF_INTERVAL_RECOVERY_VERSION] == 1
         assert progress_key not in entry.data
         day = await coord.intervals.async_query_day(date(2026, 10, 25))
-        assert day["usage_complete"] and day["cost_complete"]
+        assert day["observed_usage_complete"] and day["observed_cost_complete"]
         assert day["kwh"] == pytest.approx(50 * 0.007)
-        assert day["cost"] == pytest.approx(50 * 0.007 * 0.065)
+        assert day["observed_cost"] == pytest.approx(50 * 0.007 * 0.065)
         assert any(
             r["local_start"] == "2026-10-25T01:00:00+00:00" for r in day["intervals"]
         )

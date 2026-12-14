@@ -38,10 +38,14 @@ async def test_dst_and_idempotent_reconciliation(hass, day, count):
     assert len(result["intervals"]) == count
     assert result["expected_intervals_per_property"] == count
     assert result["missing_intervals"] == {"p1": []}
-    assert result["usage_complete"]
-    assert result["cost_complete"]
+    assert result["usage_complete"] is None
+    assert result["cost_complete"] is None
+    assert result["property_coverage_known"] is False
+    assert result["observed_usage_complete"]
+    assert result["observed_cost_complete"]
     assert result["kwh"] == count * 0.5
-    assert result["cost"] == pytest.approx(count * 0.0325)
+    assert result["cost"] is None
+    assert result["observed_cost"] == pytest.approx(count * 0.0325)
     assert all(r["effective_p_per_kwh"] == 6.5 for r in result["intervals"])
     # A newly constructed object recovers persisted data, including both folds.
     restored = await IntervalStore(hass, "test").async_query_day(day)
@@ -61,8 +65,10 @@ async def test_pending_zero_gaps_and_property_identity(hass):
     await store.async_upsert("electricity", rows, end)
     result = await store.async_query_day(start.date())
     assert result["cost"] is None
-    assert not result["usage_complete"]
-    assert not result["cost_complete"]
+    assert result["usage_complete"] is None
+    assert result["cost_complete"] is None
+    assert not result["observed_usage_complete"]
+    assert not result["observed_cost_complete"]
     assert result["known_cost"] == 0
     assert result["pending_cost_count"] == 1
     assert result["intervals"][0]["effective_p_per_kwh"] is None
@@ -70,7 +76,9 @@ async def test_pending_zero_gaps_and_property_identity(hass):
     await store.async_upsert("electricity", [Reading(start, end, 1, 0.065, "p2")], end)
     result = await store.async_query_day(start.date())
     assert len(result["intervals"]) == 2
-    assert result["cost"] == 0.065
+    assert result["cost"] is None
+    assert result["observed_cost"] == 0.065
+    assert result["observed_cost_complete"]
     assert result["pending_cost_count"] == 0
     empty = await store.async_query_day(date(2025, 11, 25))
     assert empty["has_readings"] is False
@@ -78,7 +86,7 @@ async def test_pending_zero_gaps_and_property_identity(hass):
     assert empty["cost"] is None
 
 
-async def test_completeness_includes_properties_without_any_rows(hass):
+async def test_account_wide_completeness_is_unknown_without_property_mapping(hass):
     dt_util.set_default_time_zone(dt_util.get_time_zone("Europe/London"))
     day = date(2026, 12, 8)
     start = dt_util.as_utc(dt_util.start_of_local_day(day))
@@ -95,11 +103,13 @@ async def test_completeness_includes_properties_without_any_rows(hass):
     store = IntervalStore(hass, "test")
     await store.async_upsert("electricity", rows, rows[-1].end)
 
-    result = await store.async_query_day(day, ["present", "missing"])
+    result = await store.async_query_day(day)
 
-    assert not result["usage_complete"]
-    assert not result["cost_complete"]
-    assert len(result["missing_intervals"]["missing"]) == 48
+    assert result["usage_complete"] is None
+    assert result["cost_complete"] is None
+    assert result["property_coverage_known"] is False
+    assert result["observed_usage_complete"]
+    assert result["observed_cost_complete"]
 
 
 async def test_store_isolated_when_account_changes(hass):
@@ -137,7 +147,7 @@ async def test_disabled_hourly_keeps_sensors_and_store(
         ),
     ):
         entry = await _setup(hass, fake, {"consumption_storage": "half_hourly"})
-        data = hass.data[DOMAIN][entry.entry_id]
+        data = entry.runtime_data
         assert data.consumption.last_update_success
         assert "statistics_version" not in entry.data
         assert "backfill_progress" not in entry.data
@@ -193,23 +203,25 @@ async def test_transaction_rollback_and_cursor(hass):
 async def test_websocket_query(hass, hass_ws_client, hass_admin_user):
     from types import SimpleNamespace
 
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
     from custom_components.eon_next_home.intervals import async_register_interval_query
 
     store = IntervalStore(hass, "test")
     reconcile = AsyncMock()
-    hass.data[DOMAIN] = {
-        "test": SimpleNamespace(
-            consumption=SimpleNamespace(intervals=store, async_reconcile_day=reconcile),
-            tariffs=SimpleNamespace(property_ids=[]),
-        )
-    }
+    entry = MockConfigEntry(domain=DOMAIN)
+    entry.add_to_hass(hass)
+    entry.runtime_data = SimpleNamespace(
+        consumption=SimpleNamespace(intervals=store, async_reconcile_day=reconcile),
+        tariffs=SimpleNamespace(property_ids=[]),
+    )
     async_register_interval_query(hass)
     client = await hass_ws_client(hass)
     await client.send_json(
         {
             "id": 1,
             "type": f"{DOMAIN}/electricity_intervals",
-            "config_entry_id": "test",
+            "config_entry_id": entry.entry_id,
             "date": "2026-12-08",
             "refresh": True,
         }
@@ -222,7 +234,7 @@ async def test_websocket_query(hass, hass_ws_client, hass_admin_user):
         {
             "id": 2,
             "type": f"{DOMAIN}/electricity_intervals",
-            "config_entry_id": "test",
+            "config_entry_id": entry.entry_id,
             "date": "garbage",
         }
     )
@@ -243,22 +255,24 @@ async def test_non_admin_cannot_refresh(
 ):
     from types import SimpleNamespace
 
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
     from custom_components.eon_next_home.intervals import async_register_interval_query
 
     store = IntervalStore(hass, "test")
     reconcile = AsyncMock()
-    hass.data[DOMAIN] = {
-        "test": SimpleNamespace(
-            consumption=SimpleNamespace(intervals=store, async_reconcile_day=reconcile)
-        )
-    }
+    entry = MockConfigEntry(domain=DOMAIN)
+    entry.add_to_hass(hass)
+    entry.runtime_data = SimpleNamespace(
+        consumption=SimpleNamespace(intervals=store, async_reconcile_day=reconcile)
+    )
     async_register_interval_query(hass)
     client = await hass_ws_client(hass, access_token=hass_read_only_access_token)
     await client.send_json(
         {
             "id": 1,
             "type": f"{DOMAIN}/electricity_intervals",
-            "config_entry_id": "test",
+            "config_entry_id": entry.entry_id,
             "date": "2026-12-08",
             "refresh": True,
         }
@@ -306,7 +320,7 @@ async def test_storage_modes(
     ) as factory:
         entry = await _setup(hass, fake, options)
     await async_wait_recording_done(hass)
-    consumption = hass.data[DOMAIN][entry.entry_id].consumption
+    consumption = entry.runtime_data.consumption
     hourly = await _hourly(hass, statistic_id(ACCOUNT, "electricity", "consumption"))
     assert len(hourly) == (0 if mode == "half_hourly" else 24)
     assert consumption.previous_day["electricity"].kwh == 24
@@ -320,6 +334,16 @@ async def test_storage_modes(
         day = await consumption.intervals.async_query_day(date(2026, 12, 6))
         assert len(day["intervals"]) == 48
         assert day["kwh"] == 24
+        # Recorder statistics are intentionally disabled, so the integration's
+        # global statistics version remains old. The store's completion marker
+        # must prevent treating every later poll as another full backfill.
+        consumption._async_import_fuel = AsyncMock(return_value=dt_util.utcnow())
+        await consumption._async_update_data()
+        assert consumption._async_import_fuel.await_args_list
+        assert all(
+            call.args[1] is False
+            for call in consumption._async_import_fuel.await_args_list
+        )
 
 
 @patch("custom_components.eon_next_home.energy.asyncio.sleep", _no_sleep)
@@ -350,7 +374,7 @@ async def test_switching_modes_keeps_history_and_backfills_independently(
             )
             await hass.async_block_till_done(wait_background_tasks=True)
             await async_wait_recording_done(hass)
-            consumption = hass.data[DOMAIN][entry.entry_id].consumption
+            consumption = entry.runtime_data.consumption
             # Switching modes never deletes the original recorder history.
             hourly = await _hourly(
                 hass, statistic_id(ACCOUNT, "electricity", "consumption")
@@ -384,21 +408,23 @@ def test_prototype_options_migrate_without_overriding_new_selection(options, exp
 async def test_query_cannot_enable_disabled_store(hass, hass_ws_client):
     from types import SimpleNamespace
 
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
     from custom_components.eon_next_home.intervals import async_register_interval_query
 
     reconcile = AsyncMock()
-    hass.data[DOMAIN] = {
-        "test": SimpleNamespace(
-            consumption=SimpleNamespace(intervals=None, async_reconcile_day=reconcile)
-        )
-    }
+    entry = MockConfigEntry(domain=DOMAIN)
+    entry.add_to_hass(hass)
+    entry.runtime_data = SimpleNamespace(
+        consumption=SimpleNamespace(intervals=None, async_reconcile_day=reconcile)
+    )
     async_register_interval_query(hass)
     client = await hass_ws_client(hass)
     await client.send_json(
         {
             "id": 1,
             "type": f"{DOMAIN}/electricity_intervals",
-            "config_entry_id": "test",
+            "config_entry_id": entry.entry_id,
             "date": "2026-12-08",
             "refresh": True,
         }
@@ -421,7 +447,7 @@ async def test_reenabling_both_fills_a_long_disabled_gap(
     start = datetime(2026, 12, 1, tzinfo=UTC)
     fake.readings["electricity"] = _half_hours(start, 48, 0.5, 6.5)
     entry = await _setup(hass, fake, {"consumption_storage": "both"})
-    original = hass.data[DOMAIN][entry.entry_id].consumption.intervals
+    original = entry.runtime_data.consumption.intervals
     freezer.move_to("2026-12-12T12:00:00+00:00")
     fake.readings["electricity"] = _half_hours(start, 48 * 11, 0.5, 6.5)
     with patch(
@@ -438,7 +464,7 @@ async def test_reenabling_both_fills_a_long_disabled_gap(
             entry, options={"consumption_storage": "both"}
         )
         await hass.async_block_till_done(wait_background_tasks=True)
-        consumption = hass.data[DOMAIN][entry.entry_id].consumption
+        consumption = entry.runtime_data.consumption
         day = await consumption.intervals.async_query_day(date(2026, 12, 2))
         assert day["kwh"] == 24
         assert len(day["intervals"]) == 48
