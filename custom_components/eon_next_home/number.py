@@ -6,26 +6,26 @@ import logging
 from typing import Any
 
 from homeassistant.components.number import NumberEntity, NumberMode
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import PERCENTAGE
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import ATTRIBUTION, DOMAIN
+from .const import ATTRIBUTION
 from .coordinator import EonNextEVCoordinator
+from .energy import EonNextConfigEntry
 
 _LOGGER = logging.getLogger(__name__)
 
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: EonNextConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up E.ON Next EV number entities."""
-    coordinator: EonNextEVCoordinator = hass.data[DOMAIN][entry.entry_id].ev
+    coordinator: EonNextEVCoordinator = entry.runtime_data.ev
     if coordinator.has_ev:
         async_add_entities([EonNextEVSocNumber(coordinator)])
 

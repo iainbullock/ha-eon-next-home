@@ -19,6 +19,7 @@ from homeassistant.components.recorder.models import StatisticMeanType
 from homeassistant.const import UnitOfEnergy
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import UpdateFailed
+from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 from pytest_homeassistant_custom_component.components.recorder.common import (
     async_wait_recording_done,
@@ -29,15 +30,22 @@ from custom_components.eon_next_home import energy
 from custom_components.eon_next_home.const import (
     CONF_BACKFILL_PROGRESS,
     CONF_STATISTICS_VERSION,
+    CONSUMPTION_CHECK_INTERVAL,
     CONSUMPTION_RETRY_INTERVAL,
-    CONSUMPTION_SCAN_INTERVAL,
+    CONSUMPTION_STALE_CHECK_INTERVAL,
     DOMAIN,
     MEASUREMENT_FILTERS,
+    MEASUREMENTS_MAX_PAGES,
     MEASUREMENTS_PAGE_SIZE,
     QUERY_MEASUREMENTS,
     QUERY_TARIFFS,
     STATISTICS_VERSION,
     TARIFF_SCAN_INTERVAL,
+)
+from custom_components.eon_next_home.coordinator import (
+    RATE_LIMIT_ERROR,
+    GraphQLError,
+    TokenRefreshError,
 )
 from custom_components.eon_next_home.energy import (
     EonNextConsumptionCoordinator,
@@ -55,6 +63,18 @@ from custom_components.eon_next_home.energy import (
 )
 
 T0 = datetime(2026, 10, 1, tzinfo=UTC)
+UTCNOW = "homeassistant.util.dt.utcnow"
+
+
+def _just_imported(coord) -> None:
+    """Every fuel imported now (utcnow as patched)."""
+    coord._last_import = dict.fromkeys(coord.fuels, dt_util.utcnow())
+
+
+@pytest.fixture
+async def london(hass: HomeAssistant) -> None:
+    """E.ON's days are UK days; in December UTC midnight is UK midnight."""
+    await hass.config.async_set_time_zone("Europe/London")
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
@@ -198,6 +218,26 @@ def test_is_gateway_timeout() -> None:
     other = UpdateFailed("other")
     other.__cause__ = ValueError("not an HTTP error")
     assert not _is_gateway_timeout(other)
+    # Our own request timeout running out first is treated the same
+    ours = UpdateFailed("Timed out waiting for E.ON Next")
+    ours.__cause__ = TimeoutError()
+    assert _is_gateway_timeout(ours)
+    # ...and so is an answer that stopped arriving
+    slow = UpdateFailed("Timed out waiting for E.ON Next")
+    slow.__cause__ = aiohttp.SocketTimeoutError()
+    assert _is_gateway_timeout(slow)
+    # A connection that couldn't be made in time: the query was never sent
+    unconnected = UpdateFailed("Cannot connect to E.ON Next: Connection timeout")
+    unconnected.__cause__ = aiohttp.ConnectionTimeoutError("Connection timeout")
+    assert not _is_gateway_timeout(unconnected)
+    # Getting a token is not the query: it may never have been sent
+    for cause in (
+        TimeoutError(),
+        aiohttp.ClientResponseError(MagicMock(), (), status=504),
+    ):
+        token = TokenRefreshError("Timed out getting a new E.ON Next token")
+        token.__cause__ = cause
+        assert not _is_gateway_timeout(token)
 
 
 # ── _parse_tariff ──────────────────────────────────────────────────────────────
@@ -350,7 +390,7 @@ async def test_tariff_update_copes_with_an_empty_account(hass: HomeAssistant) ->
 async def test_consumption_coordinator_setup(hass: HomeAssistant) -> None:
     coord = _consumption(hass)
     assert coord.name == f"{DOMAIN}_consumption"
-    assert coord.update_interval == timedelta(minutes=CONSUMPTION_SCAN_INTERVAL)
+    assert coord.update_interval == timedelta(minutes=CONSUMPTION_CHECK_INTERVAL)
     assert coord.account_number == ACCOUNT
 
 
@@ -364,24 +404,275 @@ async def test_fuels_are_those_with_a_tariff(hass: HomeAssistant) -> None:
 
 
 async def test_update_imports_each_fuel_and_leaves_a_current_entry_alone(
-    hass: HomeAssistant,
+    hass: HomeAssistant, london
 ) -> None:
     entry = _entry(hass, **{CONF_STATISTICS_VERSION: STATISTICS_VERSION})
     coord = _consumption(
         hass, entry=entry, tariffs_data={"electricity": object(), "gas": object()}
     )
-    latest = {"electricity": T0, "gas": T0 + timedelta(hours=1)}
+    # Electricity up to midnight; gas an hour into the next day
+    latest = {"electricity": TODAY, "gas": TODAY + timedelta(hours=1)}
     coord._async_import_fuel = AsyncMock(side_effect=lambda fuel, full: latest[fuel])
     before = dict(entry.data)
 
-    assert await coord._async_update_data() == latest
+    with patch(UTCNOW, return_value=TODAY + timedelta(hours=13)):
+        assert await coord._async_update_data() == latest
 
     assert coord._async_import_fuel.await_args_list == [
         call("electricity", False),
         call("gas", False),
     ]
-    assert coord.update_interval == timedelta(minutes=CONSUMPTION_SCAN_INTERVAL)
+    # Both are due when 10 Dec ends plus 12 hours: noon on the 11th
+    assert coord.update_interval == timedelta(hours=23)
     assert dict(entry.data) == before
+
+
+def _two_fuels(hass: HomeAssistant, **data) -> EonNextConsumptionCoordinator:
+    entry = _entry(hass, **{CONF_STATISTICS_VERSION: STATISTICS_VERSION, **data})
+    return _consumption(
+        hass, entry=entry, tariffs_data={"electricity": object(), "gas": object()}
+    )
+
+
+async def test_only_the_fuel_that_is_due_is_imported(hass: HomeAssistant, london):
+    # Both imported at 13:00 on the 10th: electricity has the 9th, gas is a day
+    # behind. Two hours on, only gas is due, so electricity isn't fetched again
+    coord = _two_fuels(hass)
+    readings = {"electricity": TODAY, "gas": TODAY - timedelta(days=1)}
+    coord._async_import_fuel = AsyncMock(side_effect=lambda fuel, full: readings[fuel])
+    with patch(UTCNOW, return_value=TODAY + timedelta(hours=13)):
+        coord.data = await coord._async_update_data()
+    assert coord.update_interval == timedelta(minutes=CONSUMPTION_CHECK_INTERVAL)
+
+    coord._async_import_fuel.reset_mock()
+    readings["gas"] = TODAY  # gas's day has arrived
+    with patch(UTCNOW, return_value=TODAY + timedelta(hours=15)):
+        assert await coord._async_update_data() == readings
+    assert coord._async_import_fuel.await_args_list == [call("gas", False)]
+    # Both now due at noon on the 11th, 21 hours away
+    assert coord.update_interval == timedelta(hours=21)
+
+
+async def test_a_fuel_due_within_a_minute_is_imported_too(hass, london) -> None:
+    # The scheduled run can start a moment early
+    coord = _two_fuels(hass)
+    readings = {"electricity": TODAY, "gas": TODAY - timedelta(days=1)}
+    coord._async_import_fuel = AsyncMock(side_effect=lambda fuel, full: readings[fuel])
+    with patch(UTCNOW, return_value=TODAY + timedelta(hours=13)):
+        coord.data = await coord._async_update_data()
+    coord._async_import_fuel.reset_mock()
+    with patch(UTCNOW, return_value=TODAY + timedelta(hours=14, minutes=59)):
+        await coord._async_update_data()
+    assert coord._async_import_fuel.await_args_list == [call("gas", False)]
+
+    coord._async_import_fuel.reset_mock()
+    # Two minutes early is a refresh asked for outside the schedule: all of them
+    with patch(UTCNOW, return_value=TODAY + timedelta(hours=16, minutes=57)):
+        await coord._async_update_data()
+    assert coord._async_import_fuel.await_args_list == [
+        call("electricity", False),
+        call("gas", False),
+    ]
+
+
+async def test_a_retry_imports_only_the_fuel_that_failed(hass, london) -> None:
+    coord = _two_fuels(hass)
+    readings = {"electricity": TODAY, "gas": TODAY}
+
+    async def gas_fails(fuel, full):
+        if fuel == "gas":
+            raise UpdateFailed("E.ON Next API error 500")
+        return readings[fuel]
+
+    coord._async_import_fuel = AsyncMock(side_effect=gas_fails)
+    with (
+        patch(UTCNOW, return_value=TODAY + timedelta(hours=13)),
+        pytest.raises(UpdateFailed),
+    ):
+        await coord._async_update_data()
+    assert coord.update_interval == timedelta(minutes=CONSUMPTION_RETRY_INTERVAL)
+
+    coord._async_import_fuel = AsyncMock(side_effect=lambda fuel, full: readings[fuel])
+    coord.data = {"electricity": TODAY, "gas": None}
+    with patch(UTCNOW, return_value=TODAY + timedelta(hours=14)):
+        await coord._async_update_data()
+    assert coord._async_import_fuel.await_args_list == [call("gas", False)]
+
+
+def _refused(message: str = "GraphQL errors: No meter") -> GraphQLError:
+    """E.ON answered, but with an error for this query."""
+    return GraphQLError(message)
+
+
+def _not_sent() -> UpdateFailed:
+    """The request itself failed, as _async_graphql raises it."""
+    err = UpdateFailed("Cannot connect to E.ON Next: refused")
+    err.__cause__ = aiohttp.ClientConnectionError("refused")
+    return err
+
+
+async def test_one_fuel_refused_still_imports_the_other(hass, london) -> None:
+    # Electricity keeps failing on something of its own: gas mustn't wait on it
+    coord = _two_fuels(hass)
+
+    async def electricity_refused(fuel, full):
+        if fuel == "electricity":
+            raise _refused()
+        return TODAY
+
+    coord._async_import_fuel = AsyncMock(side_effect=electricity_refused)
+    with (
+        patch(UTCNOW, return_value=TODAY + timedelta(hours=13)),
+        pytest.raises(UpdateFailed, match="No meter"),
+    ):
+        await coord._async_update_data()
+    assert coord._async_import_fuel.await_args_list == [
+        call("electricity", False),
+        call("gas", False),
+    ]
+    assert set(coord._last_import) == {"gas"}
+    assert coord.update_interval == timedelta(minutes=CONSUMPTION_RETRY_INTERVAL)
+    assert coord.import_failed
+
+
+async def test_the_retry_after_one_fuel_fails_leaves_the_imported_one_alone(
+    hass, london
+) -> None:
+    # The failed run doesn't update coord.data, but gas got its readings: the
+    # retry an hour on mustn't fetch them again
+    coord = _two_fuels(hass)
+    coord.data = {"electricity": TODAY - timedelta(days=1), "gas": None}
+
+    async def electricity_refused(fuel, full):
+        if fuel == "electricity":
+            raise _refused()
+        return TODAY
+
+    coord._async_import_fuel = AsyncMock(side_effect=electricity_refused)
+    with (
+        patch(UTCNOW, return_value=TODAY + timedelta(hours=13)),
+        pytest.raises(UpdateFailed),
+    ):
+        await coord._async_update_data()
+
+    coord._async_import_fuel = AsyncMock(return_value=TODAY)
+    with patch(UTCNOW, return_value=TODAY + timedelta(hours=14)):
+        assert await coord._async_update_data() == {"electricity": TODAY, "gas": TODAY}
+    assert coord._async_import_fuel.await_args_list == [call("electricity", False)]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        _not_sent(),
+        _refused(f"GraphQL errors: {RATE_LIMIT_ERROR}"),
+        TokenRefreshError("Timed out getting a new E.ON Next token"),
+        # Nothing marking it as E.ON's answer: treated as shared, cause or not
+        UpdateFailed("E.ON Next API error 504: Gateway Timeout"),
+        UpdateFailed(
+            "E.ON Next's CDN is blocking requests; not trying again for 60 min"
+        ),
+    ],
+    ids=["no connection", "rate limited", "no token", "unmarked", "cdn pause"],
+)
+async def test_a_failure_every_fuel_shares_stops_the_import(
+    hass, london, error
+) -> None:
+    # Asking for gas too would only fail again, and spend more requests on it
+    coord = _two_fuels(hass)
+    coord._async_import_fuel = AsyncMock(side_effect=error)
+    with (
+        patch(UTCNOW, return_value=TODAY + timedelta(hours=13)),
+        pytest.raises(UpdateFailed),
+    ):
+        await coord._async_update_data()
+    assert coord._async_import_fuel.await_args_list == [call("electricity", False)]
+
+
+async def test_paging_gone_wrong_for_one_fuel_still_imports_the_other(
+    hass, london
+) -> None:
+    coord = _two_fuels(hass)
+
+    async def electricity_loops(fuel, full):
+        if fuel == "electricity":
+            raise energy.PagingError("kept returning to the same page")
+        return TODAY
+
+    coord._async_import_fuel = AsyncMock(side_effect=electricity_loops)
+    with (
+        patch(UTCNOW, return_value=TODAY + timedelta(hours=13)),
+        pytest.raises(UpdateFailed, match="same page"),
+    ):
+        await coord._async_update_data()
+    assert coord._async_import_fuel.await_args_list == [
+        call("electricity", False),
+        call("gas", False),
+    ]
+
+
+async def test_a_rate_limit_after_a_refused_fuel_is_ridden_out(hass, london) -> None:
+    # Electricity refused, then gas rate limited: the rate limit is what stopped
+    # the run, so it's ridden out like any other rate limit, not raised
+    coord = _two_fuels(hass)
+    with patch(UTCNOW, return_value=TODAY + timedelta(hours=13)):
+        coord.data = {"electricity": TODAY, "gas": TODAY}
+        coord._note_good_poll()
+    errors = {
+        "electricity": _refused(),
+        "gas": _refused(f"GraphQL errors: {RATE_LIMIT_ERROR}"),
+    }
+
+    async def fail(fuel, full):
+        raise errors[fuel]
+
+    coord._async_import_fuel = AsyncMock(side_effect=fail)
+    with patch(UTCNOW, return_value=TODAY + timedelta(hours=13, minutes=5)):
+        # A refresh asked for outside the schedule imports every fuel
+        assert await coord._async_update_data() == {
+            "electricity": TODAY,
+            "gas": TODAY,
+        }
+    assert coord.import_failed
+    assert coord.update_interval == timedelta(minutes=CONSUMPTION_RETRY_INTERVAL)
+
+
+async def test_a_full_import_isnt_recorded_done_while_a_fuel_fails(
+    hass, london
+) -> None:
+    coord = _two_fuels(hass, **{CONF_STATISTICS_VERSION: 1})
+
+    async def electricity_refused(fuel, full):
+        if fuel == "electricity":
+            raise _refused()
+        return TODAY
+
+    coord._async_import_fuel = AsyncMock(side_effect=electricity_refused)
+    with (
+        patch(UTCNOW, return_value=TODAY + timedelta(hours=13)),
+        pytest.raises(UpdateFailed),
+    ):
+        await coord._async_update_data()
+    assert coord._entry.data[CONF_STATISTICS_VERSION] == 1
+
+
+async def test_a_full_import_fetches_every_fuel(hass, london) -> None:
+    coord = _two_fuels(hass)
+    readings = {"electricity": TODAY, "gas": TODAY}
+    coord._async_import_fuel = AsyncMock(side_effect=lambda fuel, full: readings[fuel])
+    with patch(UTCNOW, return_value=TODAY + timedelta(hours=13)):
+        coord.data = await coord._async_update_data()
+    # Then a new statistics version wants everything again, though none is due
+    hass.config_entries.async_update_entry(
+        coord._entry, data={**coord._entry.data, CONF_STATISTICS_VERSION: 1}
+    )
+    coord._async_import_fuel.reset_mock()
+    with patch(UTCNOW, return_value=TODAY + timedelta(hours=14)):
+        await coord._async_update_data()
+    assert coord._async_import_fuel.await_args_list == [
+        call("electricity", True),
+        call("gas", True),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -408,8 +699,8 @@ async def test_full_import_records_the_new_version_and_clears_progress(
     assert entry.data["account_number"] == ACCOUNT
 
 
-async def test_a_failed_import_retries_soon_and_the_next_success_goes_back_to_daily(
-    hass: HomeAssistant,
+async def test_a_failed_import_retries_soon_and_the_next_success_waits_till_due(
+    hass: HomeAssistant, london
 ) -> None:
     entry = _entry(hass, **{CONF_STATISTICS_VERSION: STATISTICS_VERSION})
     coord = _consumption(hass, entry=entry)
@@ -419,9 +710,133 @@ async def test_a_failed_import_retries_soon_and_the_next_success_goes_back_to_da
         await coord._async_update_data()
     assert coord.update_interval == timedelta(minutes=CONSUMPTION_RETRY_INTERVAL)
 
-    coord._async_import_fuel = AsyncMock(return_value=T0)
-    await coord._async_update_data()
-    assert coord.update_interval == timedelta(minutes=CONSUMPTION_SCAN_INTERVAL)
+    coord._async_import_fuel = AsyncMock(return_value=TODAY)
+    with patch(UTCNOW, return_value=TODAY + timedelta(hours=13)):
+        await coord._async_update_data()
+    assert coord.update_interval == timedelta(hours=23)
+
+
+# Readings up to midnight at the start of 10 Dec, so the next day's are due at
+# noon on 11 Dec
+TODAY = datetime(2026, 12, 10, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    ("hours", "latest", "interval"),
+    [
+        # Both fuels have yesterday's readings: wait until the first is due
+        (13, {"electricity": TODAY, "gas": TODAY}, timedelta(hours=23)),
+        # Gas reaches only 23:00 on the 9th: the rest of that day was due at noon
+        (
+            13,
+            {"electricity": TODAY, "gas": TODAY - timedelta(hours=1)},
+            timedelta(minutes=CONSUMPTION_CHECK_INTERVAL),
+        ),
+        # Gas is still to come for the day before, so it's looked for again soon
+        (
+            13,
+            {"electricity": TODAY, "gas": TODAY - timedelta(days=1)},
+            timedelta(minutes=CONSUMPTION_CHECK_INTERVAL),
+        ),
+        # Due right now counts as due
+        (
+            12,
+            {"electricity": TODAY - timedelta(days=1), "gas": TODAY},
+            timedelta(minutes=CONSUMPTION_CHECK_INTERVAL),
+        ),
+        # Due in half an hour: checked then, not two hours from now
+        (
+            11.5,
+            {"electricity": TODAY - timedelta(days=1), "gas": TODAY},
+            timedelta(minutes=30),
+        ),
+        # Stale gas is checked less often, but electricity still gets its turn
+        (
+            13,
+            {"electricity": TODAY, "gas": TODAY - timedelta(days=9)},
+            timedelta(minutes=CONSUMPTION_STALE_CHECK_INTERVAL),
+        ),
+        (
+            13,
+            {
+                "electricity": TODAY - timedelta(days=1),
+                "gas": TODAY - timedelta(days=9),
+            },
+            timedelta(minutes=CONSUMPTION_CHECK_INTERVAL),
+        ),
+        # A fuel with no readings yet is treated like a stale one
+        (
+            13,
+            {"electricity": TODAY, "gas": None},
+            timedelta(minutes=CONSUMPTION_STALE_CHECK_INTERVAL),
+        ),
+        (
+            13,
+            {"electricity": TODAY},
+            timedelta(minutes=CONSUMPTION_STALE_CHECK_INTERVAL),
+        ),
+        # Exactly READINGS_STALE_HOURS old is not yet stale
+        (
+            0,
+            {"electricity": TODAY, "gas": TODAY - timedelta(hours=96)},
+            timedelta(minutes=CONSUMPTION_CHECK_INTERVAL),
+        ),
+        (
+            0,
+            {
+                "electricity": TODAY,
+                "gas": TODAY - timedelta(hours=96, microseconds=1),
+            },
+            timedelta(minutes=CONSUMPTION_STALE_CHECK_INTERVAL),
+        ),
+    ],
+)
+async def test_next_import_is_when_readings_are_due(
+    hass: HomeAssistant, london, hours, latest, interval
+) -> None:
+    coord = _consumption(hass, tariffs_data={"electricity": object(), "gas": object()})
+    with patch(UTCNOW, return_value=TODAY + timedelta(hours=hours)):
+        _just_imported(coord)
+        assert coord._next_check(latest) == interval
+
+
+@pytest.mark.parametrize(
+    ("hours", "interval"),
+    [
+        # Readings reach only 14:00 on 9 Dec: the rest of that day is due at
+        # noon on the 10th, like any other day, not 36 hours after 14:00
+        (1, timedelta(hours=11)),
+        (13, timedelta(minutes=CONSUMPTION_CHECK_INTERVAL)),
+    ],
+)
+async def test_a_part_day_waits_only_for_the_rest_of_that_day(
+    hass: HomeAssistant, london, hours, interval
+) -> None:
+    coord = _consumption(hass, tariffs_data={"electricity": object()})
+    latest = {"electricity": TODAY - timedelta(hours=10)}
+    with patch(UTCNOW, return_value=TODAY + timedelta(hours=hours)):
+        _just_imported(coord)
+        assert coord._next_check(latest) == interval
+
+
+async def test_the_day_the_clocks_go_back_is_25_hours(
+    hass: HomeAssistant, london
+) -> None:
+    # Readings up to midnight starting 25 Oct 2026 (23:00 UTC the day before):
+    # that day ends at midnight GMT, 25 hours later, so its readings are due
+    # at noon on the 26th, 37 hours on, not 36
+    coord = _consumption(hass, tariffs_data={"electricity": object()})
+    up_to = datetime(2026, 10, 24, 23, tzinfo=UTC)
+    with patch(UTCNOW, return_value=up_to + timedelta(hours=13)):
+        _just_imported(coord)
+        assert coord._next_check({"electricity": up_to}) == timedelta(hours=24)
+
+
+async def test_with_no_fuels_the_next_import_is_a_while_off(
+    hass: HomeAssistant,
+) -> None:
+    coord = _consumption(hass, tariffs_data={})
+    assert coord._next_check({}) == timedelta(minutes=CONSUMPTION_STALE_CHECK_INTERVAL)
 
 
 async def test_saving_backfill_progress_keeps_the_other_fuels_progress(
@@ -598,11 +1013,109 @@ async def test_query_measurements_tolerates_missing_data(
     )
 
 
+async def test_query_measurements_stops_when_a_cursor_comes_round_again(
+    hass: HomeAssistant,
+) -> None:
+    # A cursor E.ON has already given would only fetch the same pages again
+    ev = _ev(
+        side_effect=_pages(
+            _page([_node(T0)], True, "c1"),
+            _page([_node(T0)], True, "c2"),
+            _page([_node(T0)], True, "c1"),
+        )
+    )
+    with pytest.raises(
+        UpdateFailed,
+        match=r"^E\.ON Next's gas readings for 2026-10-01 00:00:00\+00:00 to 2026-10-01 00:00:00\+00:00 kept returning to the same page$",
+    ):
+        await _consumption(hass, ev)._async_query_measurements("42", "gas", T0, T0, 50)
+    assert ev.async_graphql_query.await_count == 3
+
+
+async def test_query_measurements_gives_up_after_the_most_pages_a_query_needs(
+    hass: HomeAssistant,
+) -> None:
+    pages = [_page([_node(T0)], True, f"c{n}") for n in range(MEASUREMENTS_MAX_PAGES)]
+    ev = _ev(side_effect=_pages(*pages))
+    with pytest.raises(UpdateFailed, match=f"ran past {MEASUREMENTS_MAX_PAGES} pages$"):
+        await _consumption(hass, ev)._async_query_measurements("42", "gas", T0, T0, 50)
+    assert ev.async_graphql_query.await_count == MEASUREMENTS_MAX_PAGES
+
+
+async def test_query_measurements_follows_the_most_pages_a_query_needs(
+    hass: HomeAssistant,
+) -> None:
+    pages = [
+        _page([_node(T0)], True, f"c{n}") for n in range(MEASUREMENTS_MAX_PAGES - 1)
+    ] + [_page([_node(T0)])]
+    ev = _ev(side_effect=_pages(*pages))
+    readings = await _consumption(hass, ev)._async_query_measurements(
+        "42", "gas", T0, T0, 50
+    )
+    assert len(readings) == MEASUREMENTS_MAX_PAGES
+
+
+def test_a_week_of_half_hours_fits_well_within_the_page_limit() -> None:
+    assert MEASUREMENTS_MAX_PAGES * MEASUREMENTS_PAGE_SIZE >= 20 * 7 * 48
+
+
 # ── _async_query_split_on_timeout ──────────────────────────────────────────────
 
 
 def _hours(n: float) -> timedelta:
     return timedelta(hours=n)
+
+
+async def test_only_readings_starting_in_the_range_asked_for_are_kept(
+    hass: HomeAssistant,
+) -> None:
+    # E.ON also sends the half-hours either side: each belongs to the
+    # neighbouring range, where it's counted
+    coord = _consumption(hass)
+    end = T0 + _hours(1)
+    coord._async_query_measurements = AsyncMock(
+        return_value=[
+            _reading(T0 - _hours(0.5)),
+            _reading(T0),
+            _reading(T0 + _hours(0.5)),
+            _reading(end),
+        ]
+    )
+    readings = await coord._async_query_split_on_timeout("42", "gas", T0, end, 50)
+    assert [r.start for r in readings] == [T0, T0 + _hours(0.5)]
+
+
+async def test_two_meters_with_the_same_reading_are_both_kept(
+    hass: HomeAssistant,
+) -> None:
+    # Readings carry no meter: two identical ones for one half-hour can be two
+    # meters (both idle, say), so neither is dropped
+    coord = _consumption(hass)
+    coord._async_query_measurements = AsyncMock(
+        return_value=[_reading(T0, 0.0, 0.0), _reading(T0, 0.0, 0.0)]
+    )
+    readings = await coord._async_query_split_on_timeout(
+        "42", "gas", T0, T0 + _hours(1), 50
+    )
+    assert len(readings) == 2
+
+
+async def test_a_reading_sent_with_both_halves_of_a_split_is_counted_once(
+    hass: HomeAssistant, sleeps
+) -> None:
+    coord = _consumption(hass)
+    end = T0 + _hours(12)
+    middle = T0 + _hours(6)
+
+    async def fake_query(property_id, fuel, start, query_end, limit):
+        if query_end - start > _hours(6):
+            raise _timeout()
+        # Each half also sends the half-hour that starts where it ends
+        return [_reading(start), _reading(query_end)]
+
+    coord._async_query_measurements = fake_query
+    readings = await coord._async_query_split_on_timeout("42", "gas", T0, end, 50)
+    assert [r.start for r in readings] == [T0, middle]
 
 
 async def test_a_timed_out_query_is_halved_until_it_fits(
@@ -1013,7 +1526,7 @@ async def test_an_import_with_nothing_new_keeps_the_previous_data_up_to_date_sen
     )
     entry = await _setup(hass, fake)
     await async_wait_recording_done(hass)
-    data = hass.data[DOMAIN][entry.entry_id]
+    data = entry.runtime_data
     previous = data.consumption.data["electricity"]
     assert previous == datetime(2026, 10, 17, tzinfo=UTC)
 

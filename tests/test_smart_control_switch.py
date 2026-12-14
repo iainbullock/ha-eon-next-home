@@ -25,13 +25,14 @@ def _data(suspended):
     }
 
 
-def _switch(data, ev_device_id="EV1", device_id="DEV1"):
+def _switch(data, ev_device_id="EV1", device_id="DEV1", linked="EV1"):
     coordinator = SimpleNamespace(
         data=data,
         account_number="A-1",
         device_info={},
         ev_device_id=ev_device_id,
         device_id=device_id,
+        async_linked_vehicle_id=AsyncMock(return_value=linked),
         async_graphql_mutation=AsyncMock(),
         async_request_refresh=AsyncMock(),
         async_add_listener=lambda *a, **k: lambda: None,
@@ -81,18 +82,42 @@ async def test_turn_on_resumes() -> None:
     assert switch.is_on is True
 
 
-async def test_falls_back_to_the_stored_device_id() -> None:
-    switch, coord = _switch(_data(False), ev_device_id=None)
+async def test_goes_to_the_car_linked_now_not_the_polled_one() -> None:
+    # The last poll saw EV1; E.ON has since been switched to EV2
+    switch, coord = _switch(_data(False), linked="EV2")
     await switch.async_turn_off()
-    assert coord.async_graphql_mutation.await_args.args[1]["deviceId"] == "DEV1"
+    coord.async_graphql_mutation.assert_awaited_once_with(
+        MUTATION_SMART_CONTROL, {"deviceId": "EV2", "action": "SUSPEND"}
+    )
 
 
-async def test_refuses_without_a_device_id() -> None:
-    switch, coord = _switch(_data(False), ev_device_id=None, device_id=None)
-    with pytest.raises(HomeAssistantError, match="device ID"):
+async def test_refuses_with_no_car_linked() -> None:
+    switch, coord = _switch(_data(False), linked=None)
+    with pytest.raises(
+        HomeAssistantError,
+        match="^Can't suspend smart charging: E.ON Next has no car linked$",
+    ):
         await switch.async_turn_off()
     coord.async_graphql_mutation.assert_not_awaited()
     assert switch.is_on is True
+    assert switch.assumed_state is False
+
+
+@pytest.mark.parametrize(
+    "error",
+    [UpdateFailed("nope"), aiohttp.ClientConnectionError("nope"), TimeoutError()],
+)
+async def test_refuses_when_the_linked_car_cant_be_read(error) -> None:
+    switch, coord = _switch(_data(True))
+    coord.async_linked_vehicle_id.side_effect = error
+    with pytest.raises(
+        HomeAssistantError,
+        match="^Couldn't resume smart charging: couldn't check which car",
+    ):
+        await switch.async_turn_on()
+    coord.async_graphql_mutation.assert_not_awaited()
+    assert switch.is_on is False
+    assert switch.assumed_state is False
 
 
 @pytest.mark.parametrize(

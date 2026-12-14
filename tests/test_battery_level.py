@@ -81,14 +81,18 @@ async def test_setup_creates_it(hass: HomeAssistant) -> None:
     ev = SimpleNamespace(
         has_ev=True, data=FULL, account_number="A-1", device_info=DEVICE
     )
-    hass.data.setdefault(DOMAIN, {})["E1"] = SimpleNamespace(
+    data = SimpleNamespace(
         ev=ev,
         history=None,
         tariffs=SimpleNamespace(data={}),
         consumption=SimpleNamespace(fuels=[]),
+        account=None,
+        meter_info=None,
     )
     added = []
-    await s.async_setup_entry(hass, SimpleNamespace(entry_id="E1"), added.extend)
+    await s.async_setup_entry(
+        hass, SimpleNamespace(entry_id="E1", runtime_data=data), added.extend
+    )
     ids = [e.unique_id for e in added]
     assert ids.count("A-1_battery_level") == 1
     assert ids.count("A-1_battery_level_read_at") == 1

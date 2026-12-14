@@ -19,7 +19,7 @@ import aiohttp
 import pytest
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
-from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
+from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.aiohttp_client import SERVER_SOFTWARE
 from homeassistant.helpers.update_coordinator import UpdateFailed
 from multidict import CIMultiDict
@@ -119,11 +119,13 @@ class FakeSession:
     def __init__(self, *responses: FakeResponse, connector=None) -> None:
         self.responses = list(responses)
         self.calls: list[tuple] = []
+        self.timeouts: list = []
         self.connector = connector
         self.closed = False
 
-    async def post(self, url, json=None, headers=None) -> FakeResponse:
+    async def post(self, url, json=None, headers=None, **options) -> FakeResponse:
         self.calls.append((url, json, headers))
+        self.timeouts.append(options.get("timeout"))
         return self.responses.pop(0)
 
     async def close(self) -> None:
@@ -195,6 +197,17 @@ async def test_post_sends_once_and_releases_the_response() -> None:
         assert not response.released
     assert response.released
     assert session.calls == [(GRAPHQL_URL, {"q": 1}, {"H": "v"})]
+
+
+async def test_every_request_has_a_time_limit() -> None:
+    # aiohttp's default lets one request hang for 5 minutes
+    session = FakeSession(_ok())
+    async with auth.async_post(session, json={}, headers={}):
+        pass
+    assert session.timeouts == [aiohttp.ClientTimeout(total=60, connect=20)]
+    # Connecting has its own, shorter limit, so a connection that can't be made
+    # is told apart from a slow answer (see energy._is_gateway_timeout)
+    assert auth.REQUEST_TIMEOUT.connect < auth.REQUEST_TIMEOUT.total
 
 
 async def test_post_releases_the_response_even_if_the_body_raises() -> None:
@@ -644,6 +657,49 @@ async def test_token_refresh_turns_a_dropped_connection_into_a_retry(
     assert exc.value.__cause__ is boom
 
 
+@pytest.mark.parametrize(
+    ("boom", "message"),
+    [
+        (TimeoutError(), "Timed out getting a new E.ON Next token"),
+        (
+            aiohttp.ClientResponseError(
+                MagicMock(), (), status=504, message="Gateway Time-out"
+            ),
+            "Token refresh failed — E.ON Next API error 504: Gateway Time-out",
+        ),
+    ],
+)
+async def test_a_slow_or_failing_token_exchange_is_a_token_error(
+    make_coord, boom, message
+) -> None:
+    # Told apart from the query it was for, so a readings import doesn't
+    # treat it as that query being too slow
+    coord = make_coord()
+    with patch.object(coord_mod, "async_obtain_token", AsyncMock(side_effect=boom)):
+        with pytest.raises(coord_mod.TokenRefreshError) as exc:
+            await coord._do_token_refresh()
+    assert str(exc.value) == message
+    assert exc.value.__cause__ is boom
+    assert coord._token == "tok"
+
+
+async def test_a_cdn_block_on_the_token_exchange_still_pauses_requests(
+    make_coord,
+) -> None:
+    coord = make_coord()
+    coord._token_expiry = 0  # due a new token
+    blocked = aiohttp.ClientResponseError(
+        MagicMock(), (), status=403, headers={"Server": "cloudflare"}
+    )
+    with (
+        patch.object(coord_mod, "async_obtain_token", AsyncMock(side_effect=blocked)),
+        patch.object(coord, "_async_reset_session", AsyncMock()),
+        pytest.raises(UpdateFailed, match="^E.ON Next API error 403"),
+    ):
+        await coord._async_graphql("q", {}, mutation=False)
+    assert coord._blocked_until > 0
+
+
 # GraphQL queries ---------------------------------------------------------------------
 
 
@@ -1051,6 +1107,26 @@ async def test_a_mutation_timeout_is_reported(make_coord) -> None:
         await coord.async_graphql_mutation("m", {})
 
 
+class _DroppedBody(FakeResponse):
+    """A 200 whose body never fully arrives."""
+
+    async def json(self) -> dict:
+        raise aiohttp.ClientPayloadError("connection dropped")
+
+
+@pytest.mark.parametrize("mutation", [False, True])
+async def test_a_connection_dropped_mid_answer_is_a_failed_request(
+    make_coord, mutation
+) -> None:
+    # Not an unexpected error: UpdateFailed, so retries and ride-outs apply
+    coord = make_coord()
+    coord._session = FakeSession(_DroppedBody(200))
+    with pytest.raises(
+        UpdateFailed, match="^Lost the connection to E.ON Next: connection dropped$"
+    ):
+        await coord._async_graphql("q", {}, mutation=mutation)
+
+
 async def test_a_mutation_respects_the_cdn_pause(make_coord) -> None:
     coord = make_coord()
     coord._blocked_until = time.monotonic() + 600
@@ -1174,7 +1250,7 @@ async def test_set_preferences_sets_every_day_the_same(make_coord) -> None:
     coord = make_coord()
     coord.data = {"devices": [_ev(schedules=_days())]}
     with patch.object(coord, "async_graphql_mutation", AsyncMock()) as mutate:
-        await coord.async_set_preferences("06:15:30", 80)
+        await coord.async_set_preferences("06:15:30", 80, "DEV1")
     mutate.assert_awaited_once()
     mutation, variables = mutate.await_args.args
     assert mutation == MUTATION_SET_DEVICE_PREFS
@@ -1202,7 +1278,7 @@ async def test_set_preferences_does_not_depend_on_the_stored_schedules(
     coord = make_coord()
     coord.data = {"devices": [_ev(schedules=schedules)]}
     with patch.object(coord, "async_graphql_mutation", AsyncMock()) as mutate:
-        await coord.async_set_preferences("07:00", 90)
+        await coord.async_set_preferences("07:00", 90, "DEV1")
     sent = mutate.await_args.args[1]["input"]["schedules"]
     assert [s["dayOfWeek"] for s in sent] == [
         "MONDAY",
@@ -1214,26 +1290,6 @@ async def test_set_preferences_does_not_depend_on_the_stored_schedules(
         "SUNDAY",
     ]
     assert {(s["time"], s["max"]) for s in sent} == {("07:00", 90)}
-
-
-async def test_set_preferences_uses_the_stored_id_before_any_data_arrives(
-    make_coord,
-) -> None:
-    coord = make_coord()
-    coord.data = None
-    with patch.object(coord, "async_graphql_mutation", AsyncMock()) as mutate:
-        await coord.async_set_preferences("07:00", 90)
-    assert mutate.await_args.args[1]["input"]["deviceId"] == "DEV1"
-
-
-async def test_set_preferences_needs_a_device_id(make_coord) -> None:
-    data = {k: v for k, v in BASE_DATA.items() if k != "device_id"}
-    coord = make_coord(data={**data, "token_expiry": int(time.time()) + 10_000})
-    coord.data = {"devices": []}
-    with patch.object(coord, "async_graphql_mutation", AsyncMock()) as mutate:
-        with pytest.raises(HomeAssistantError, match="device ID"):
-            await coord.async_set_preferences("07:00", 90)
-    mutate.assert_not_awaited()
 
 
 DISPATCHES = [
@@ -1789,7 +1845,7 @@ async def test_unloading_the_entry_closes_its_session(
     await hass.async_block_till_done()
 
     assert session.closed
-    assert entry.entry_id not in hass.data[DOMAIN]
+    assert not hasattr(entry, "runtime_data")
     assert entry.state is ConfigEntryState.NOT_LOADED
 
 
@@ -1848,15 +1904,16 @@ async def test_a_failed_first_refresh_still_closes_the_session(
     await hass.config_entries.async_unload(entry.entry_id)  # cancels the pending retry
 
 
-async def test_a_failed_platform_unload_keeps_the_entry_data(hass) -> None:
+@pytest.mark.parametrize("result", [True, False])
+async def test_unload_returns_the_platform_unload_result(hass, result) -> None:
     entry = _integration_entry(hass)
-    hass.data[DOMAIN] = {entry.entry_id: "data"}
     with patch.object(
-        hass.config_entries, "async_unload_platforms", AsyncMock(return_value=False)
+        hass.config_entries,
+        "async_unload_platforms",
+        AsyncMock(return_value=result),
     ) as unload:
-        assert await integration.async_unload_entry(hass, entry) is False
+        assert await integration.async_unload_entry(hass, entry) is result
     unload.assert_awaited_once_with(entry, integration.PLATFORMS)
-    assert hass.data[DOMAIN] == {entry.entry_id: "data"}
 
 
 @patch("custom_components.eon_next_home.energy.asyncio.sleep", _no_sleep)
@@ -1892,13 +1949,13 @@ async def test_setup_registers_the_coordinators_for_the_platforms(
     ) as background:
         assert await _set_up(hass, entry)
 
-    data = hass.data[DOMAIN][entry.entry_id]
+    data = entry.runtime_data
     assert isinstance(data.ev, coord_mod.EonNextEVCoordinator)
     assert data.ev.hass is hass
     assert data.tariffs.account_number == ACCOUNT
     assert data.consumption.account_number == ACCOUNT
     assert (
-        hass.states.get("sensor.e_on_next_energy_electricity_current_rate") is not None
+        hass.states.get("sensor.e_on_next_electricity_meter_current_rate") is not None
     )
     # The statistics import is a named background task, and a do-nothing listener keeps
     # its coordinator polling even when no entity listens
@@ -2003,18 +2060,6 @@ def test_legacy_preferences_exist_when_only_the_weekday_schedule_is_set() -> Non
 
 
 # ── Mutation-testing gaps in the coordinator ───────────────────────────────────
-
-
-async def test_set_preferences_without_a_device_id_says_why(make_coord) -> None:
-    data = {k: v for k, v in BASE_DATA.items() if k != "device_id"}
-    coord = make_coord(data={**data, "token_expiry": int(time.time()) + 10_000})
-    coord.data = {"devices": []}
-    with pytest.raises(HomeAssistantError) as err:
-        await coord.async_set_preferences("07:00", 90)
-    assert (
-        str(err.value)
-        == "Can't set charging preferences: the EV's device ID isn't known yet"
-    )
 
 
 async def test_ocpp_removal_is_remembered_and_logged_with_the_cause(
@@ -2169,7 +2214,7 @@ async def test_an_account_with_no_ev_still_sets_up_without_ev_entities(
     assert await _set_up(hass, entry, _KrakenEV(ev_linked=False))
 
     assert entry.state is ConfigEntryState.LOADED
-    stored = hass.data[DOMAIN][entry.entry_id]
+    stored = entry.runtime_data
     assert stored.ev.has_ev is False
     assert stored.history is None
     # The balance and payments don't need a car
@@ -2198,15 +2243,15 @@ async def test_the_entry_reloads_when_an_ev_appears_on_an_energy_only_account(
     ):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done(wait_background_tasks=True)
-        assert hass.data[DOMAIN][entry.entry_id].ev.has_ev is False
+        assert entry.runtime_data.ev.has_ev is False
 
         # A car gets linked: the next poll finds it and the entry reloads
         fake.ev_linked = True
-        await hass.data[DOMAIN][entry.entry_id].ev.async_refresh()
+        await entry.runtime_data.ev.async_refresh()
         await hass.async_block_till_done(wait_background_tasks=True)
 
         assert entry.state is ConfigEntryState.LOADED
-        stored = hass.data[DOMAIN][entry.entry_id]
+        stored = entry.runtime_data
         assert stored.ev.has_ev is True
         assert stored.history is not None
         registered = er.async_entries_for_config_entry(
@@ -2236,7 +2281,7 @@ async def test_setup_wires_up_the_charging_history_coordinator(
     with patch.object(ConfigEntry, "async_create_background_task", spy):
         assert await _set_up(hass, entry, _KrakenEV())
 
-    stored = hass.data[DOMAIN][entry.entry_id]
+    stored = entry.runtime_data
     assert isinstance(stored.history, EonNextChargingHistoryCoordinator)
     assert stored.history.hass is hass
     assert stored.history._ev is stored.ev
@@ -2262,7 +2307,7 @@ async def test_setup_reads_the_account_balance_in_the_background(
     with patch.object(ConfigEntry, "async_create_background_task", spy):
         assert await _set_up(hass, entry, _KrakenEV())
 
-    stored = hass.data[DOMAIN][entry.entry_id]
+    stored = entry.runtime_data
     assert isinstance(stored.account, EonNextAccountCoordinator)
     assert stored.account._ev is stored.ev
     assert f"{DOMAIN}_account" in names
@@ -2272,6 +2317,74 @@ async def test_setup_reads_the_account_balance_in_the_background(
     assert balance is not None and balance.state == "123.45"
     renewal = hass.states.get("binary_sensor.e_on_next_energy_tariff_renewal_available")
     assert renewal is not None and renewal.state == "on"
+
+
+async def test_a_token_timeout_is_not_split_like_a_slow_query(hass) -> None:
+    # The token exchange timing out says nothing about the readings query,
+    # which may never have been sent: raised as it is, the range left whole
+    from datetime import UTC, datetime
+
+    from custom_components.eon_next_home import energy
+
+    entry = MockConfigEntry(domain=DOMAIN, unique_id=ACCOUNT, data={**BASE_DATA})
+    entry.add_to_hass(hass)
+    ev = coord_mod.EonNextEVCoordinator(hass, entry)
+    try:
+        coord = energy.EonNextConsumptionCoordinator(hass, entry, ev, MagicMock())
+        start = datetime(2026, 10, 1, tzinfo=UTC)
+        end = start + timedelta(days=7)
+        calls = []
+
+        async def fake_query(property_id, fuel, s, e, limit):
+            calls.append((s, e))
+            err = coord_mod.TokenRefreshError("Timed out getting a new E.ON Next token")
+            err.__cause__ = TimeoutError()
+            raise err
+
+        coord._async_query_measurements = fake_query
+        with (
+            patch.object(energy.asyncio, "sleep", AsyncMock()) as sleep,
+            pytest.raises(coord_mod.TokenRefreshError),
+        ):
+            await coord._async_query_split_on_timeout("1", "gas", start, end, 10)
+        assert calls == [(start, end)]
+        sleep.assert_not_awaited()
+    finally:
+        await ev._session.close()
+
+
+async def test_a_connect_timeout_is_not_split_like_a_slow_query(hass) -> None:
+    # A connection that couldn't be made in time: the query was never sent, so
+    # a smaller one can't help. Raised as it is, the range left whole
+    from datetime import UTC, datetime
+
+    from custom_components.eon_next_home import energy
+
+    entry = MockConfigEntry(domain=DOMAIN, unique_id=ACCOUNT, data={**BASE_DATA})
+    entry.add_to_hass(hass)
+    ev = coord_mod.EonNextEVCoordinator(hass, entry)
+    try:
+        coord = energy.EonNextConsumptionCoordinator(hass, entry, ev, MagicMock())
+        start = datetime(2026, 10, 1, tzinfo=UTC)
+        end = start + timedelta(days=7)
+        calls = []
+
+        async def fake_query(property_id, fuel, s, e, limit):
+            calls.append((s, e))
+            err = UpdateFailed("Cannot connect to E.ON Next: Connection timeout")
+            err.__cause__ = aiohttp.ConnectionTimeoutError("Connection timeout")
+            raise err
+
+        coord._async_query_measurements = fake_query
+        with (
+            patch.object(energy.asyncio, "sleep", AsyncMock()) as sleep,
+            pytest.raises(UpdateFailed, match="^Cannot connect"),
+        ):
+            await coord._async_query_split_on_timeout("1", "gas", start, end, 10)
+        assert calls == [(start, end)]
+        sleep.assert_not_awaited()
+    finally:
+        await ev._session.close()
 
 
 async def test_a_gateway_timeout_on_an_odd_number_of_hours_splits_on_a_whole_hour(

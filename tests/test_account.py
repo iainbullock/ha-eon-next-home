@@ -438,6 +438,7 @@ def _hass_data(account):
         ev=SimpleNamespace(has_ev=False, data=None),
         tariffs=SimpleNamespace(data={}, device_info=DEVICE),
         consumption=SimpleNamespace(fuels=[]),
+        meter_info=None,
         history=None,
         account=account,
     )
@@ -446,8 +447,7 @@ def _hass_data(account):
 @pytest.mark.parametrize("with_account", [True, False])
 async def test_setup_adds_the_account_entities(hass, with_account) -> None:
     account = _coordinator(copy.deepcopy(PARSED)) if with_account else None
-    hass.data.setdefault(DOMAIN, {})["E1"] = _hass_data(account)
-    entry = SimpleNamespace(entry_id="E1")
+    entry = SimpleNamespace(entry_id="E1", runtime_data=_hass_data(account))
     added = []
     await sn.async_setup_entry(hass, entry, added.extend)
     await bs.async_setup_entry(hass, entry, added.extend)

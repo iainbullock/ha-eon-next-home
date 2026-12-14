@@ -18,8 +18,38 @@ CONF_DEVICE_ID = "device_id"
 CONF_NAME_DEVICE_AFTER_VEHICLE = "name_device_after_vehicle"
 DEVICE_NAME = "E.ON Next"
 CONF_STATISTICS_VERSION = "statistics_version"
+# Retained only to migrate options from the unreleased boolean prototype.
+CONF_HOURLY_STATISTICS = "hourly_statistics"
+CONF_CONSUMPTION_STORAGE = "consumption_storage"
+STORAGE_HOURLY = "hourly"
+STORAGE_HALF_HOURLY = "half_hourly"
+STORAGE_BOTH = "both"
+
+
+def consumption_storage_mode(options) -> str:
+    """Keep existing installations hourly-only unless the user opts in.
+
+    Explicit prototype options retain their meaning; merely upgrading from
+    upstream must not create a new database or start a second backfill.
+    """
+    if mode := options.get(CONF_CONSUMPTION_STORAGE):
+        return mode
+    if CONF_HOURLY_STATISTICS in options:
+        return STORAGE_BOTH if options[CONF_HOURLY_STATISTICS] else STORAGE_HALF_HOURLY
+    return STORAGE_HOURLY
+
+
 # Per fuel, how far a full re-import has got, so a failed one resumes there
 CONF_BACKFILL_PROGRESS = "backfill_progress"
+# Independent of recorder/schema versions: one repair pass for existing stores.
+CONF_INTERVAL_RECOVERY_VERSION = "interval_recovery_version"
+CONF_INTERVAL_RECOVERY_PROGRESS = "interval_recovery_progress"
+CONF_INTERVAL_HOURLY_RECOVERY_VERSION = "interval_hourly_recovery_version"
+CONF_INTERVAL_HOURLY_RECOVERY_PROGRESS = "interval_hourly_recovery_progress"
+INTERVAL_RECOVERY_VERSION = 1
+# Bound extra supplier requests even when a batch has many real meter gaps.
+MAX_GAP_RECOVERY_QUERIES = 8
+MAX_RECOVERABLE_GAP_HOURS = 2
 
 # Polling interval — configurable via the integration's options flow
 CONF_SCAN_INTERVAL = "scan_interval"
@@ -149,15 +179,33 @@ TARIFF_SCAN_INTERVAL = 60  # minutes
 # Raise a repair this long before a fixed-term tariff ends, unless E.ON already
 # holds a follow-on agreement for that fuel
 TARIFF_ENDING_WARNING_DAYS = 42
-# Meter readings arrive as a daily batch 1-2 days late, so once a day is enough
-# (each HA start also runs an import).
-CONSUMPTION_SCAN_INTERVAL = 24 * 60  # minutes
+# Meter readings arrive as a daily batch, a day's worth for each fuel at a
+# time: on the account this was tuned on, 12-20 hours after the day ends for
+# electricity and 20-36 hours for gas. So a fuel's next day isn't looked for until this long after
+# it ends, then is checked for every CONSUMPTION_CHECK_INTERVAL until it
+# arrives. Each HA start also runs an import.
+CONSUMPTION_READINGS_DUE_HOURS = 12
+CONSUMPTION_CHECK_INTERVAL = 2 * 60  # minutes
+# A fuel whose readings are already stale (a smart meter, DCC or consent
+# problem) or that has none yet isn't expecting them any time soon, so while
+# only such fuels are waiting the checks are this far apart
+CONSUMPTION_STALE_CHECK_INTERVAL = 6 * 60  # minutes
+# A scheduled import can start a moment before the time it was set for; a
+# fuel due within this is imported with it
+CONSUMPTION_DUE_TOLERANCE = 1  # minutes
+# A rate-limited import keeps showing the last "readings up to" for up to
+# twice this since the last good import (see RidesOutBlips), as a day's
+# readings can turn up at any time of day
+CONSUMPTION_RIDE_OUT_INTERVAL = 24 * 60  # minutes
 # Each run re-imports this many days so late or corrected half-hours are picked up.
 CONSUMPTION_OVERLAP_DAYS = 3
 # How far back the first import looks. The API simply returns nothing before supply start.
 CONSUMPTION_BACKFILL_DAYS = 730
 # Kraken rejects pages over its limit with KT-CT-1202; 1000 is accepted.
 MEASUREMENTS_PAGE_SIZE = 1000
+# A week of half-hours fits in one page, so this many means E.ON's paging has
+# gone wrong (a cursor that never ends): the import stops and tries again later.
+MEASUREMENTS_MAX_PAGES = 20
 # Long ranges that span a tariff change can come back without cost data, so
 # readings are fetched a week at a time, and a week that still lacks costs is
 # fetched again a day at a time.
@@ -173,11 +221,12 @@ MEASUREMENTS_PROBE_DAYS = 30
 MEASUREMENTS_MIN_SPLIT_HOURS = 6
 GATEWAY_TIMEOUT_STATUSES = (502, 503, 504)
 
-# After a failed import, try again this soon instead of waiting a whole day
+# After a failed import, try again this soon instead of waiting until the next
+# day's readings are due
 CONSUMPTION_RETRY_INTERVAL = 60  # minutes
 
-# Readings normally arrive up to 2 days late and are imported once a day, so
-# "readings up to" can be nearly 72 hours old on a normal day. Past this,
+# Readings normally arrive up to 2 days late, so "readings up to" can be
+# nearly 72 hours old on a normal day. Past this,
 # a whole day is overdue and the "Readings Stale" binary sensor turns on (a
 # smart meter, DCC or consent problem, or the import failing)
 READINGS_STALE_HOURS = 96
@@ -308,12 +357,21 @@ DEFAULT_READY_BY = "07:00"
 # "home_assistant" (a write from this integration, once E.ON confirms it) or
 # "outside_home_assistant" (the E.ON Next app, or E.ON itself)
 EVENT_PREFERENCES_CHANGED = f"{DOMAIN}_preferences_changed"
+# Fired when a poll finds E.ON's planned charging slots have changed
+EVENT_PLAN_CHANGED = f"{DOMAIN}_plan_changed"
 
 SERVICE_SET_CHARGE_PREFERENCES = "set_charge_preferences"
 SERVICE_REPLAN = "replan"
+ATTR_EXPECTED_VEHICLE_ID = "expected_vehicle_id"
 ATTR_CONFIG_ENTRY_ID = "config_entry_id"
 ATTR_TARGET_CHARGE = "target_charge"
 ATTR_READY_BY = "ready_by"
+ATTR_WAIT_FOR_PLAN = "wait_for_plan"
+
+# wait_for_plan: E.ON usually re-plans within a few minutes of a change
+PLAN_WAIT_MINUTES = 10
+PLAN_CHECK_SECONDS = 30
+PLAN_CHECKS = PLAN_WAIT_MINUTES * 60 // PLAN_CHECK_SECONDS
 
 # SmartFlexDeviceState values in which Kraken can smart-charge the car right now
 # (at home, plugged in and controllable). Any other state means E.ON can't plan:

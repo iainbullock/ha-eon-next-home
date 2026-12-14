@@ -469,7 +469,6 @@ def test_reading(value, expected) -> None:
 async def test_setup_creates_the_ev_sensors_with_the_ev_coordinator(
     hass: HomeAssistant,
 ) -> None:
-    from custom_components.eon_next_home.const import DOMAIN
 
     ev = SimpleNamespace(
         has_ev=True,
@@ -479,14 +478,17 @@ async def test_setup_creates_the_ev_sensors_with_the_ev_coordinator(
         last_update_success=True,
         async_add_listener=lambda *a, **k: lambda: None,
     )
-    hass.data.setdefault(DOMAIN, {})["E1"] = SimpleNamespace(
+    data = SimpleNamespace(
         ev=ev,
         tariffs=SimpleNamespace(data={}),
         consumption=SimpleNamespace(fuels=[]),
+        meter_info=None,
         account=None,
     )
     added = []
-    await bs.async_setup_entry(hass, SimpleNamespace(entry_id="E1"), added.extend)
+    await bs.async_setup_entry(
+        hass, SimpleNamespace(entry_id="E1", runtime_data=data), added.extend
+    )
     kinds = [type(e) for e in added]
     for kind in (
         bs.EonNextSlotActiveBinarySensor,
