@@ -44,6 +44,7 @@ from .energy import (
     tariff_ending_issue_id,
 )
 from .history import EonNextChargingHistoryCoordinator
+from .intervals import async_register_interval_query
 from .meter_info import (
     EonNextMeterInfoCoordinator,
     device_identifiers,
@@ -138,6 +139,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         schema=REPLAN_SCHEMA,
         supports_response=SupportsResponse.OPTIONAL,
     )
+    async_register_interval_query(hass)
     return True
 
 
